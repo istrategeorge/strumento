@@ -13,6 +13,73 @@ a USB-C cable. You can then install this firmware directly
   <a href="https://felixrieseberg.github.io/strumento/"><img src="web/img/settings.jpg" alt="Strumento showing machine settings" width="31%"></a>
 </p>
 
+## What this fork adds
+
+This is a fork of [felixrieseberg/strumento](https://github.com/felixrieseberg/strumento).
+It adds a direct Bluetooth link to the machine, a Bookoo scale, and automatic
+shot logging. Tested on a Linea Micra.
+
+> **The web installer flashes the original firmware, without any of this.**
+> To get these features, build and flash from source; see
+> [Building this fork](#building-this-fork) below.
+
+**Direct Bluetooth to the machine**
+- **Instant shot timer.** The timer starts the moment the paddle moves, from
+  the machine's own Bluetooth shot counter instead of a cloud push a few
+  seconds later.
+- **Live boiler temperature.** The needle shows the actual coffee boiler
+  temperature as it heats; a brass dot marks the target.
+- **Works without internet.** Power, steam and temperature commands go over
+  Bluetooth, and the clock is kept by the Core2's real-time clock. It needs the
+  internet once, to fetch the machine's Bluetooth key from La Marzocco; after
+  that the key is stored on the device.
+- **Wakes on a flush.** Moving the paddle wakes the screen from standby.
+- **BT SHOT TIMER** (Settings) turns the direct link off, freeing the
+  machine's Bluetooth for the La Marzocco app; the cloud timer takes over.
+
+**Bookoo Themis scale** (Ultra / Mini)
+- Connects automatically when the scale is switched on; no pairing.
+- During a shot the dial shows the weight in the cup instead of "SECONDS".
+- Paddle up zeroes the scale and starts its timer; paddle down stops it.
+  (A quick water flush also zeroes it: the machine only reports that a run
+  was a flush once it ends.)
+- Stats shows the scale's live weight and battery.
+
+**Automatic shot log for the Dial-In app**
+- Each shot is saved on the Core2 with its time (from the machine), its yield
+  (weight gained in the cup, from the scale) and the boiler temperature.
+- The Dial-In iPhone app picks the shots up over Bluetooth, in the background,
+  and logs them tagged **Auto**. Shots wait on the Core2 (up to 32, kept
+  through power-off) until the phone has them; the home screen shows
+  "N TO SYNC" until then.
+- Only paddle shots count: weighing beans, flushes and backflushes are never
+  logged, and runs under 5 seconds are ignored.
+
+**Fixes**
+- La Marzocco's updated privacy policy blocks the cloud API until it's
+  accepted, which left the dial blank until the first shot. The device now
+  shows a notice and can accept it itself.
+- A failed login renewal no longer retries every 4 seconds.
+
+### Building this fork
+
+The Bluetooth stack doesn't fit in the original Arduino build, so this fork
+builds Arduino as an ESP-IDF component with a trimmed configuration
+(`sdkconfig.defaults`). The first build downloads ESP-IDF 4.4 and takes a
+while.
+
+```sh
+git clone https://github.com/istrategeorge/strumento.git
+cd strumento
+python3.11 -m venv .venv            # ESP-IDF 4.4 tooling: Python 3.11 works, 3.14 does not
+.venv/bin/pip install platformio    # Windows: .venv\Scripts\pip
+.venv/bin/pio run -e m5core2 -t upload --upload-port <port>
+```
+
+`<port>` is the Core2's serial port, e.g. `COM3` on Windows or
+`/dev/cu.usbserial-…` on macOS. Your settings (WiFi, La Marzocco login) and the
+saved Bluetooth key survive reflashing.
+
 ## Making your own
 
 I built this on a $50
