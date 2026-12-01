@@ -3,9 +3,34 @@
 #include "storage.h"
 #include "lm_crypto.h"
 #include "lm_cloud.h"
+#include "lm_ble.h"
 #include "ui.h"
+#include <sys/time.h>
+#include <time.h>
 
 static TaskHandle_t g_cloudTask;
+
+// No internet → no NTP. Seed the system clock from the Core2's battery-backed
+// RTC (kept in UTC; lmcloud writes it after every NTP sync), and apply the
+// saved time zone now rather than when WiFi comes up.
+static void clockFromRtc() {
+  if (M5.Rtc.isEnabled()) {
+    m5::rtc_datetime_t dt;
+    if (M5.Rtc.getDateTime(&dt) && dt.date.year >= 2024) {
+      setenv("TZ", "UTC0", 1); tzset();
+      struct tm t = {};
+      t.tm_year = dt.date.year - 1900; t.tm_mon = dt.date.month - 1; t.tm_mday = dt.date.date;
+      t.tm_hour = dt.time.hours; t.tm_min = dt.time.minutes; t.tm_sec = dt.time.seconds;
+      struct timeval tv = { mktime(&t), 0 };
+      settimeofday(&tv, nullptr);
+      Serial.printf("[time] clock from RTC: %04d-%02d-%02d %02d:%02d UTC\n", dt.date.year,
+                    dt.date.month, dt.date.date, dt.time.hours, dt.time.minutes);
+    } else {
+      Serial.println("[time] RTC not set yet — waiting for NTP");
+    }
+  }
+  setenv("TZ", cfg::timeZoneChoice(settings.timeZoneIndex).posix, 1); tzset();
+}
 static void cloudTask(void*) {
   lmcloud::begin();
   for (;;) { lmcloud::loop(); vTaskDelay(pdMS_TO_TICKS(10)); }
@@ -18,6 +43,7 @@ void setup() {
   M5.begin(c);
 
   settings.load();
+  clockFromRtc();
   ui::begin();
   if (settings.wifiSsid.isEmpty() || settings.lmUser.isEmpty()) {
     ui::forceSetup();                       // first boot — straight to credentials
@@ -27,6 +53,7 @@ void setup() {
 
   if (!lmcrypto::init()) { ui::splash("crypto init failed"); delay(3000); }
   // Network/cloud on core 0; UI/touch stays on core 1 (Arduino loop).
+  lmble::begin();                           // waits for the cloud to hand it the BLE key
   xTaskCreatePinnedToCore(cloudTask, "lmcloud", 12*1024, nullptr, 2, &g_cloudTask, 0);
 }
 

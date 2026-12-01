@@ -29,6 +29,7 @@ struct State {
   BoilerStatus  coffeeStatus = BoilerStatus::Unknown;
   float         coffeeTarget = 0;
   float         coffeeTempMin = 80, coffeeTempMax = 100, coffeeTempStep = 0.5;
+  float         coffeeTempLive = 0;              // actual boiler °C over Bluetooth; 0 = n/a
   // steam boiler
   BoilerStatus  steamStatus  = BoilerStatus::Unknown;
   bool          steamEnabled = false;
@@ -45,6 +46,8 @@ struct State {
   // shot timer
   int64_t       brewingStartMs = 0;              // server epoch ms; 0 = not brewing
   float         lastShotSec    = 0;
+  float         lastBrewSec    = 0;              // last pump run, shot *or* flush —
+                                                 // what the timer freezes on
   int64_t       lastShotAtMs   = 0;
   // smart standby
   bool          sbEnabled    = false;
@@ -65,6 +68,11 @@ struct State {
   // misc
   uint64_t      nextStandbyMs  = 0;
   String        modelName, serial;
+  bool          policyBlocked  = false;          // cloud 403 USER_MUST_ACCEPT_POLICY —
+                                                 // REST reads refused until the user
+                                                 // accepts LM's policy in the official app
+  enum class PolicyAccept : uint8_t { Idle, Sending, Failed };
+  PolicyAccept  policyAccept   = PolicyAccept::Idle; // on-device acceptance progress
   uint32_t      lastUpdateMs   = 0;              // millis() of last good parse
 };
 
@@ -87,6 +95,19 @@ bool setPreBrew(bool on);                 // compat wrapper → setPreMode
 bool setPreBrewTimes(float secIn, float secOut);
 bool setSmartStandby(bool enabled, int minutes, bool afterLastBrew);
 bool startBackflush();
+// Accept LM's required privacy policy (PUT /users/policy), the same call the
+// official app makes. The optional profiling + commercial consents are sent
+// as false. Only call after the user confirms on screen.
+void acceptPolicy();
+
+// Bluetooth shot counter feed (lm_ble task). While the link is live it owns
+// brewing start/stop; the cloud keeps power/standby and everything else.
+void bleLink(bool live);
+void bleBrewUpdate(float machineTimerSec, bool backflush);
+void bleBrewStop(float finalSec, bool flush);   // flush: don't count it as the last shot
+void bleCoffeeTemp(float celsius);
+void bleMachineMode(const char* mode);            // "BrewingMode" / "StandBy" / "EcoMode"
+void bleBoilers(float coffeeTarget, float coffeeCurrent, int steamEnabled /* -1 = n/a */);
 
 // Connectivity nudges
 void reconnect();                   // drop everything and re-auth (after creds edit)

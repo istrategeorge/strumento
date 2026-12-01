@@ -10,3 +10,5 @@ shots/
 src/secrets.h
 src/version.h
 .github/photos/
+sdkconfig.m5core2
+sdkconfig.m5core2.old

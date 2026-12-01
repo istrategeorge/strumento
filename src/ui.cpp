@@ -14,6 +14,10 @@
 #include "ui.h"
 #include "config.h"
 #include "lm_cloud.h"
+#include "lm_ble.h"
+#include "scale.h"
+#include "shotlog.h"
+#include "phonesync.h"
 #include "storage.h"
 #include "keyboard.h"
 #include "fonts.h"
@@ -52,9 +56,9 @@ static AAFont AA_WORDMARK, AA_SERIF_SM, AA_LABEL, AA_LABEL_SM, AA_NUM_LG, AA_NUM
 #define F_NUM_LG    AA_NUM_LG.vlw
 #define F_NUM_MD    AA_NUM_MD.vlw
 
-enum class Screen { Home, Brewing, Controls, Settings, Stats };
+enum class Screen { Home, Brewing, Controls, Settings, Stats, Policy };
 static Screen   g_scr = Screen::Home;
-static bool     g_dirty = true;
+static volatile bool g_dirty = true;   // also set from the cloud/BLE tasks (onChange)
 static M5Canvas g_can(&M5.Display);
 static uint32_t g_lastFrame = 0;
 static float    g_shotHold = 0;       // seconds shown briefly after brew ends
@@ -84,8 +88,21 @@ static uint8_t nextOpt(const uint8_t (&a)[N], uint8_t cur){
   for(size_t i=0;i<N;++i) if(a[i]==cur) return a[(i+1)%N];
   return a[0];
 }
+// Screen-off standby: backlight + panel off, WiFi/Bluetooth stay connected, so a
+// paddle pull (shot or flush) or a touch brings the display straight back.
+static bool g_screenOff = false;
+static void screenOff(){
+  g_screenOff=true; g_dimmed=false;
+  M5.Display.setBrightness(0); M5.Display.sleep();
+}
+static void screenOn(){
+  if (!g_screenOff) return;
+  g_screenOff=false;
+  M5.Display.wakeup(); M5.Display.setBrightness(BRIGHT_FULL);
+}
 static void noteActivity(){
   g_lastActivity=millis();
+  screenOn();
   if (g_dimmed){ g_dimmed=false; M5.Display.setBrightness(BRIGHT_FULL); }
 }
 static void goToSleep(){
@@ -96,6 +113,18 @@ static void goToSleep(){
   M5.Power.powerOff();          // AXP shutdown — power button wakes (cold boot)
   M5.Power.deepSleep(0, true);  // PMIC-less fallback: ESP deep sleep, touch wake
   esp_deep_sleep_start();       // last resort — never returns
+}
+// Idle auto-sleep. On USB power keep the device connected with just the screen
+// off, so moving the paddle wakes it; on battery, power off as before.
+static bool onUsbPower(){
+  int16_t vbus = M5.Power.getVBUSVoltage();           // mV, -1/0 if unknown
+  bool chg = M5.Power.isCharging()==m5::Power_Class::is_charging;
+  Serial.printf("[pwr] vbus=%d mV charging=%d\n", vbus, chg);
+  return vbus > 4000 || chg;
+}
+static void autoSleep(){
+  if (onUsbPower()) { Serial.println("[pwr] idle: screen off, staying connected"); screenOff(); }
+  else              { Serial.println("[pwr] idle on battery: power off");        goToSleep(); }
 }
 
 struct Btn { int x,y,w,h; std::function<void()> tap; };
@@ -118,7 +147,7 @@ static String ago(int64_t atMs) {
   if (s<172800) return String((int)(s/3600))+"h";
   return String((int)(s/86400))+"d";
 }
-static String hhmm(int min){ char b[8]; snprintf(b,sizeof b,"%02d:%02d",min/60,min%60); return b; }
+static String hhmm(int min){ char b[24]; snprintf(b,sizeof b,"%02d:%02d",min/60,min%60); return b; }
 
 static void applyTimeZone() {
   configTzTime(cfg::timeZoneChoice(settings.timeZoneIndex).posix, cfg::NTP_POOL);
@@ -255,7 +284,8 @@ static void header(const lmcloud::State& s, bool forceDark=false) {
   g_can.fillRect(W/2-ww/2-8,10,ww+16,20,bg);
   g_can.drawString(wm, W/2, 19);
   // status dot · clock — clear hairline behind both
-  uint16_t dot = (s.net==lmcloud::Net::WsLive)?BRASS_HI:
+  // gold = live link to the machine (cloud WS or direct Bluetooth)
+  uint16_t dot = (s.net==lmcloud::Net::WsLive || lmble::live())?BRASS_HI:
                  (s.net>=lmcloud::Net::AuthOk)?INK_40:LM_RED;
   g_can.fillRect(10,16,16,8,bg);
   g_can.drawSpot(18,19,2,dot);
@@ -282,6 +312,20 @@ static void keys(std::initializer_list<std::pair<const char*,std::function<void(
 }
 
 // ── HOME ── swipeable pages ──────────────────────────────────────────────────
+// La Marzocco refuses REST reads until the account accepts its updated
+// privacy policy — tell the user where to fix it instead of showing OFFLINE/0.
+// Tapping it opens the on-device confirm screen.
+static void policyNotice(const lmcloud::State& s,int cx,int cy){
+  using PA = lmcloud::State::PolicyAccept;
+  tracked(cx,cy-18,"ACCEPT",2,LM_RED,&F_LABEL,middle_center);
+  tracked(cx,cy-2, "POLICY",2,LM_RED,&F_LABEL,middle_center);
+  const char* sub = s.policyAccept==PA::Sending ? "SENDING..."
+                  : s.policyAccept==PA::Failed  ? "FAILED - TAP"
+                  :                               "TAP HERE";
+  tracked(cx,cy+16,sub,1,INK_40,&F_LABEL_SM,middle_center);
+  g_btns.push_back({cx-60,cy-60,120,120,[]{ g_scr=Screen::Policy; g_dirty=true; }});
+}
+
 static void homeDial(const lmcloud::State& s,bool on,float temp,
                      lmcloud::BoilerStatus cstat){
   const int cx=W/2, cy=106, r=66;
@@ -295,13 +339,22 @@ static void homeDial(const lmcloud::State& s,bool on,float temp,
     float a=(135+270*frac)*DEG_TO_RAD;
     g_can.drawWedgeLine(cx+cosf(a)*(r-22),cy+sinf(a)*(r-22),
                         cx+cosf(a)*(r-6), cy+sinf(a)*(r-6), 1.5f,0.5f, LM_RED);
-    char tbuf[8]; snprintf(tbuf,sizeof tbuf,"%.0f",c2disp(temp));
+    // Needle + number show the live boiler temp (Bluetooth); a brass dot on
+    // the rim marks the target so heat-up progress reads at a glance.
+    if (!g_dbgOn && s.coffeeTempLive>0 && s.coffeeTarget>0){
+      float tf=constrain((s.coffeeTarget-s.coffeeTempMin)/range,0.f,1.f);
+      float ta=(135+270*tf)*DEG_TO_RAD;
+      g_can.drawSpot(cx+cosf(ta)*(r-3), cy+sinf(ta)*(r-3), 3, BRASS_HI);
+    }
+    char tbuf[16]; snprintf(tbuf,sizeof tbuf,"%.0f",c2disp(temp));
     g_can.setFont(&F_NUM_LG); g_can.setTextColor(FG());
     g_can.setTextDatum(middle_center);
     int tw=g_can.textWidth(tbuf);
     g_can.drawString(tbuf, cx, cy-2);
     ring(cx+tw/2+6, cy-16, 3,2, INK_40, FACE());
     tracked(cx, cy+30, boilerWord(cstat), 3, FG(), &F_LABEL, middle_center);
+  } else if (s.policyBlocked) {
+    policyNotice(s,cx,cy);
   } else {
     tracked(cx,cy-2,
             s.machine==lmcloud::MachineStatus::StandBy?"STANDBY":"OFFLINE",
@@ -313,6 +366,7 @@ static void homeDial(const lmcloud::State& s,bool on,float temp,
 static void homeTally(const lmcloud::State& s){
   const int cx=W/2, cy=106, r=66;
   bezel(cx,cy,r,FACE());
+  if (s.policyBlocked && s.totalCoffee==0){ policyNotice(s,cx,cy); return; }
   char n[10]; snprintf(n,sizeof n,"%d",s.totalCoffee);
   g_can.setFont(&F_NUM_LG); g_can.setTextColor(FG());
   g_can.setTextDatum(middle_center);
@@ -343,7 +397,9 @@ static void renderHome(const lmcloud::State& s){
 
   bool on = g_dbgOn || s.machine==lmcloud::MachineStatus::PoweredOn ||
             s.machine==lmcloud::MachineStatus::Brewing;
-  float temp = g_dbgOn ? 93.f : s.coffeeTarget;
+  float temp = g_dbgOn ? 93.f
+             : s.coffeeTempLive>0 ? s.coffeeTempLive   // actual, over Bluetooth
+             : s.coffeeTarget;                         // cloud only knows the target
   auto cstat = g_dbgOn ? lmcloud::BoilerStatus::Ready : s.coffeeStatus;
 
   switch(g_homePage){
@@ -360,14 +416,19 @@ static void renderHome(const lmcloud::State& s){
   int  cleanDays = s.lastCleanMs ? (int)((epochMs()-s.lastCleanMs)/86400000) : -1;
   bool cleanDue  = cleanDays > 7;
   if (s.lastShotSec>0){
-    char l[20],rb[16];
+    char l[24],rb[24];
     snprintf(l,sizeof l,"LAST  %.1fs",s.lastShotSec);
     tracked(W/2-dotW/2-12,ly,l,1,INK_40,&F_LABEL_SM,middle_right);
-    if (cleanDue) snprintf(rb,sizeof rb,"CLEAN  %dd",cleanDays);
-    else          snprintf(rb,sizeof rb,"%s AGO",ago(s.lastShotAtMs).c_str());
-    tracked(W/2+dotW/2+12,ly,rb,1,cleanDue?LM_RED:INK_40,&F_LABEL_SM,middle_left);
+    // Shots not yet in the Dial-In app beat "N AGO" — worth knowing before
+    // switching the Core2 off.
+    size_t toSync = shotlog::pendingCount();
+    uint16_t rc = INK_40;
+    if (cleanDue)      { snprintf(rb,sizeof rb,"CLEAN  %dd",cleanDays); rc=LM_RED; }
+    else if (toSync)   { snprintf(rb,sizeof rb,"%u TO SYNC",(unsigned)toSync); rc=BRASS; }
+    else                 snprintf(rb,sizeof rb,"%s AGO",ago(s.lastShotAtMs).c_str());
+    tracked(W/2+dotW/2+12,ly,rb,1,rc,&F_LABEL_SM,middle_left);
   } else if (cleanDue){
-    char rb[16]; snprintf(rb,sizeof rb,"CLEAN  %dd",cleanDays);
+    char rb[24]; snprintf(rb,sizeof rb,"CLEAN  %dd",cleanDays);
     tracked(W/2+dotW/2+12,ly,rb,1,LM_RED,&F_LABEL_SM,middle_left);
   }
 
@@ -430,7 +491,13 @@ static void renderBrewing(const lmcloud::State& s){
   char frac[4]; snprintf(frac,sizeof frac,".%d",(int)(sec*10)%10);
   g_can.drawString(frac, cx+tw/2+2, cy+16);
 
-  tracked(cx,cy+40,"SECONDS",4,INK_40,&F_LABEL_SM,middle_center);
+  // Scale connected: live weight in the cup instead of the "SECONDS" caption.
+  if (scale::live() && scale::weightAgeMs() < 1500){
+    char wb[16]; snprintf(wb,sizeof wb,"%.1f G",scale::weight());
+    tracked(cx,cy+40,wb,2,BRASS_HI,&F_LABEL,middle_center);
+  } else {
+    tracked(cx,cy+40,"SECONDS",4,INK_40,&F_LABEL_SM,middle_center);
+  }
 }
 
 // ── CONTROLS ─────────────────────────────────────────────────────────────────
@@ -521,7 +588,7 @@ static void renderControls(const lmcloud::State& s){
     uint32_t el = millis()-s.bfPhaseAtMs;
     int left = (s.bfPhaseAtMs && el<cfg::BACKFLUSH_ARM_MS)
                ? (int)((cfg::BACKFLUSH_ARM_MS-el+999)/1000) : 0;
-    char b[20];
+    char b[32];
     if (left) snprintf(b,sizeof b,"MOVE PADDLE  %d",left);
     else      snprintf(b,sizeof b,"MOVE PADDLE");     // grace: window lapsed,
                                                       // waiting on the cloud
@@ -595,6 +662,15 @@ static void renderStats(const lmcloud::State& s){
           (s.lastCleanMs && (epochMs()-s.lastCleanMs)>7LL*86400000)?LM_RED:0);   y+=36;
   statRow(y,"water",         s.plumbedIn?"PLUMBED":"TANK");                   y+=36;
   statRow(y,"wifi",          String(s.wifiRssi)+" dBm");                      y+=36;
+  { String bt = lmble::status(); bt.toUpperCase();
+    statRow(y,"bluetooth",   bt, lmble::live()?0:INK_40); }                   y+=36;
+  { String sc = scale::live() ? String(scale::weight(),1)+" G" : String("NOT FOUND");
+    if (scale::live() && scale::battery()>=0) sc += "  "+String(scale::battery())+"%";
+    statRow(y,"scale",       sc, scale::live()?0:INK_40); }                   y+=36;
+  { size_t n = shotlog::pendingCount();
+    String v = n ? String(n)+" WAITING" : String("UP TO DATE");
+    if (phonesync::connected()) v += "  PHONE";
+    statRow(y,"dial-in sync",v, n?LM_RED:0); }                                y+=36;
   for (auto& f : s.firmwares){
     String k = f.type; k.toLowerCase(); k += " fw";
     String v = f.version; if(f.status.length()) v += "  "+f.status;
@@ -621,6 +697,31 @@ static void renderStats(const lmcloud::State& s){
   keys({
     { "BACK",  []{ g_scr=Screen::Home;     g_ctrlScroll=0; g_dirty=true; } },
     { "SETUP", []{ g_scr=Screen::Settings; g_ctrlScroll=0; g_dirty=true; } },
+  });
+}
+
+// ── POLICY — confirm accepting La Marzocco's required privacy policy ─────────
+static void renderPolicy(const lmcloud::State& s){
+  g_can.fillScreen(BG()); vignette(); g_btns.clear();
+  header(s);
+  tracked(W/2,36,"PRIVACY POLICY",4,FG(),&F_LABEL,top_center);
+  static const char* L[] = {
+    "LA MARZOCCO HOLDS BACK DATA",
+    "UNTIL YOUR ACCOUNT ACCEPTS",
+    "ITS LATEST PRIVACY POLICY.",
+    "",
+    "ACCEPT SENDS THAT FOR YOUR",
+    "ACCOUNT. OPTIONAL MARKETING",
+    "AND PROFILING STAY OFF.",
+  };
+  int y=70;
+  for (const char* l : L){
+    if (*l) tracked(W/2,y,l,1,INK_40,&F_LABEL_SM,top_center);
+    y+=17;
+  }
+  keys({
+    { "CANCEL", []{ g_scr=Screen::Home; g_dirty=true; } },
+    { "ACCEPT", []{ lmcloud::acceptPolicy(); g_scr=Screen::Home; g_homePage=0; g_dirty=true; } },
   });
 }
 
@@ -666,6 +767,12 @@ static void renderSettings(){
     settings.save();
     g_dirty=true;
   }); y+=36;
+  // Direct Bluetooth link for an instant shot timer. Off frees the machine's
+  // Bluetooth for the phone app; the cloud timer then takes over.
+  toggleRow(y,"BT SHOT TIMER",settings.bleTimer,[]{
+    settings.bleTimer=!settings.bleTimer; settings.save();
+    lmble::setEnabled(settings.bleTimer); g_dirty=true;
+  }); y+=40;
   auto secLbl=[](uint8_t s)->String{ return s==0?"OFF":s<60?String(s)+"s":String(s/60)+"m"; };
   auto minLbl=[](uint8_t m)->String{ return m==0?"OFF":String(m)+"m"; };
   cycleRow(y,"DIM AFTER", secLbl(settings.dimSec).c_str(), []{
@@ -704,6 +811,7 @@ static void render(){
            s.backflush==lmcloud::BackflushStatus::Off && g_scr!=Screen::Settings){
     // backflush cycles pulse the pump and report Brewing — that's cleaning,
     // not a shot, so don't hijack the chronograph for it
+    if (g_scr!=Screen::Brewing) noteActivity();      // wake a dimmed screen for the shot
     g_scr=Screen::Brewing; g_shotHoldUntil=0;        // live brew — cancel any freeze
   }
   else if (g_scr==Screen::Brewing &&
@@ -718,9 +826,10 @@ static void render(){
     // real pour. Snap the dial to LM's authoritative extractionSeconds and hold
     // it on screen briefly, so the last number shown is the machine's own
     // measurement — not the latency-inflated live value.
-    if (g_shotHoldUntil==0 && s.lastShotSec>0){
+    // lastBrewSec: the shot, or a flush — whatever the pump just ran for.
+    if (g_shotHoldUntil==0 && s.lastBrewSec>0){
       const auto& hold = cfg::shotHoldChoice(settings.shotHoldIndex);
-      g_shotHold=s.lastShotSec;
+      g_shotHold=s.lastBrewSec;
       g_shotHoldUntil = hold.seconds ? millis() + hold.seconds * 1000UL : SHOT_HOLD_UNTIL_TAP;
     }
     if (g_shotHoldUntil==0 ||
@@ -734,6 +843,7 @@ static void render(){
     case Screen::Controls: renderControls(s); break;
     case Screen::Settings: renderSettings();  break;
     case Screen::Stats:    renderStats(s);    break;
+    case Screen::Policy:   renderPolicy(s);   break;
   }
   lmcloud::unlockState();
   g_can.pushSprite(0,0);
@@ -755,6 +865,7 @@ void begin(){
   AA_NUM_MD  .load(vlw_num_md,   sizeof vlw_num_md);
   g_dark = settings.darkMode;
   lmcloud::onChange([]{ g_dirty=true; });
+  onUsbPower();                              // log what the PMIC reports at boot
 }
 
 void forceSetup(){ g_scr=Screen::Settings; g_dirty=true; }
@@ -828,11 +939,20 @@ void tick(){
     g_dimmed=false; M5.Display.setBrightness(BRIGHT_FULL);
     if (touched) s_swallow=true;
   }
+  // Screen-off standby: the pump starting (shot or flush — the machine reports
+  // both as Brewing the moment the paddle moves) or a touch wakes it.
+  if (g_screenOff){
+    bool pump = lmcloud::state().machine==lmcloud::MachineStatus::Brewing;
+    if (touched || pump){
+      screenOn(); g_lastActivity=now; g_dirty=true;
+      if (touched) s_swallow=true;
+    }
+  }
   uint32_t idle = now - g_lastActivity;
-  if (!g_dimmed && settings.dimSec && idle > (uint32_t)settings.dimSec*1000){
+  if (!g_screenOff && !g_dimmed && settings.dimSec && idle > (uint32_t)settings.dimSec*1000){
     g_dimmed=true; M5.Display.setBrightness(BRIGHT_DIM);
   }
-  if (settings.sleepMin && idle > (uint32_t)settings.sleepMin*60000) goToSleep();
+  if (!g_screenOff && settings.sleepMin && idle > (uint32_t)settings.sleepMin*60000) autoSleep();
 
   if (t.wasPressed()){
     g_dragging=false; g_dragStartX=t.x; g_dragStartY=t.y;

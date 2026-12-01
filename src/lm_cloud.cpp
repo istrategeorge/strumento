@@ -3,6 +3,7 @@
 #include "storage.h"
 #include "config.h"
 #include "lm_ca.h"
+#include "lm_ble.h"
 
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -10,6 +11,9 @@
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <sys/time.h>
+#include <esp_sntp.h>
+#include <M5Unified.h>        // M5.Rtc — keep the hardware clock in sync
 
 namespace lmcloud {
 
@@ -22,12 +26,16 @@ static bool                  g_registered  = false;
 static bool                  g_wsSubscribed = false;
 static String                g_wsHdr;             // keep alive while WS holds the c_str
 static uint32_t              g_nextPoll = 0, g_nextSlowPoll = 0,
-                             g_nextWifiTry = 0, g_nextWsTry = 0;
+                             g_nextWifiTry = 0, g_nextWsTry = 0,
+                             g_nextAuthTry = 0;
+static uint32_t              g_wifiBeganAt = 0, g_wifiUpAt = 0;   // non-blocking WiFi
+static bool                  g_rtcWritten  = false;               // RTC set from NTP once
+static bool                  g_timeSynced  = false;               // SNTP completed (latched)
 
 // cross-task command queue (UI → cloud task)
 enum class Cmd : uint8_t { None, Power, Steam, SteamLevel, CoffeeTemp, PreMode,
                            PreBrewTimes, SmartStandby, Backflush, Reconnect,
-                           _Count };
+                           AcceptPolicy, _Count };
 struct QItem { Cmd c; float f, f2; bool b; };
 static QueueHandle_t g_q;
 static volatile bool g_wantReconnect = false;
@@ -106,17 +114,37 @@ static void bfSet(BackflushStatus bs) {
 
 static bool pending(Cmd c);   // fwd — defined in debounce section
 
+// Bluetooth shot counter (lm_ble). While the link is live it owns brewing
+// start/stop: cloud frames lag by seconds and would otherwise re-enter or
+// stretch a shot that BLE already ended.
+static volatile bool g_bleLive    = false;
+static bool          g_bleBrewing = false;     // under StateLock
+static volatile bool g_forcePoll  = false;     // one REST dashboard refresh asap
+
+static int64_t nowEpochMs() {
+  struct timeval tv; gettimeofday(&tv, nullptr);
+  return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
 static void applyWidgets(JsonArrayConst widgets) {
   for (JsonObjectConst w : widgets) {
     const char* code = w["code"] | "";
     JsonObjectConst o = w["output"];
     if (!strcmp(code, "CMMachineStatus")) {
-      g_state.machine        = parseMachine(o["status"] | "");
-      g_state.brewingStartMs = o["brewingStartTime"].isNull() ? 0
-                               : (int64_t)(o["brewingStartTime"].as<double>());
+      MachineStatus m = parseMachine(o["status"] | "");
+      if (g_bleLive) {
+        // power/standby still come from the cloud; brewing only from BLE
+        if (m == MachineStatus::Brewing)                       m = MachineStatus::PoweredOn;
+        if (g_bleBrewing && m == MachineStatus::PoweredOn)     m = MachineStatus::Brewing;
+      } else {
+        g_state.brewingStartMs = o["brewingStartTime"].isNull() ? 0
+                                 : (int64_t)(o["brewingStartTime"].as<double>());
+      }
+      g_state.machine = m;
       JsonObjectConst lc = o["lastCoffee"];
       if (!lc.isNull()) {
         g_state.lastShotSec  = lc["extractionSeconds"] | g_state.lastShotSec;
+        if (!g_bleLive) g_state.lastBrewSec = g_state.lastShotSec;   // BLE sets its own
         g_state.lastShotAtMs = lc["time"].isNull() ? g_state.lastShotAtMs
                                : (int64_t)(lc["time"].as<double>());
       }
@@ -197,6 +225,7 @@ static int httpJson(const char* method, const String& path, const String& body,
   HTTPClient http; http.setReuse(false); http.setTimeout(12000);
   String url = String(cfg::LM_API) + path;
   if (!http.begin(tls, url)) return -1;
+  tls.setHandshakeTimeout(12);
   auto h = lmcrypto::sign();
   http.addHeader("X-App-Installation-Id", h.instId);
   http.addHeader("X-Timestamp",           h.timestamp);
@@ -206,13 +235,32 @@ static int httpJson(const char* method, const String& path, const String& body,
   http.addHeader("Content-Type", "application/json");
   int code = body.isEmpty() ? http.sendRequest(method)
                             : http.sendRequest(method, (uint8_t*)body.c_str(), body.length());
+  if (code < 0) {
+    char tlsErr[96] = "";
+    tls.lastError(tlsErr, sizeof tlsErr);
+    Serial.printf("[lm] %s %s failed: %s | tls: %s | wifi rssi %d | heap %u, largest block %u\n",
+                  method, path.c_str(), http.errorToString(code).c_str(), tlsErr,
+                  WiFi.RSSI(), ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  }
   if (out && code > 0 && code < 400) {
     String payload = http.getString();
     auto err = deserializeJson(*out, payload);
     if (err) Serial.printf("[lm] json err %s (%u bytes)\n", err.c_str(), payload.length());
   } else if (code >= 400) {
+    String err = http.getString();
     Serial.printf("[lm] %s %s -> %d %s\n", method, path.c_str(), code,
-                  http.getString().substring(0,200).c_str());
+                  err.substring(0,200).c_str());
+    // LM gates the REST API behind a (re)accepted privacy policy. WS pushes
+    // still flow, so without this the device looks half-connected: no temp or
+    // counters until a shot triggers a push.
+    if (code == 403 && err.indexOf("USER_MUST_ACCEPT_POLICY") >= 0 &&
+        !g_state.policyBlocked) {
+      Serial.println("[lm] policy acceptance required — accept it in the La Marzocco app");
+      StateLock _l; g_state.policyBlocked = true; changed();
+    }
+  }
+  if (auth && code == 200 && !strcmp(method, "GET") && g_state.policyBlocked) {
+    StateLock _l; g_state.policyBlocked = false; changed();
   }
   http.end();
   return code;
@@ -259,26 +307,45 @@ static bool refreshTok() {
   return true;
 }
 
+// False until a REST dashboard fetch succeeds. While false we keep polling
+// every POLL_DASHBOARD_MS even with the WS live — WS only pushes on change, so
+// a failed initial fetch would otherwise leave the screen empty until a shot.
+static bool g_dashOk = false;
+
 static void pollDashboard() {
   JsonDocument resp;
   int code = httpJson("GET", "/things/" + settings.lmSerial + "/dashboard", "", &resp, true);
   Serial.printf("[lm] /dashboard -> %d (heap=%u)\n", code, ESP.getFreeHeap());
-  if (code == 200) applyDashboard(resp);
+  g_dashOk = (code == 200);
+  if (g_dashOk) applyDashboard(resp);
 }
 
-static void discoverSerial() {
-  if (!settings.lmSerial.isEmpty()) return;
+// GET /things: auto-discovers the serial on first run, and hands the machine's
+// Bluetooth key (bleAuthToken) to the BLE shot-counter client.
+static void fetchThings() {
   JsonDocument resp;
   int code = httpJson("GET", "/things", "", &resp, true);
   Serial.printf("[lm] /things -> %d\n", code);
   if (code != 200) return;
   JsonArrayConst arr = resp.as<JsonArrayConst>();
   if (arr.isNull() || arr.size() == 0) return;
-  const char* sn = arr[0]["serialNumber"] | "";
-  if (!*sn) return;
-  settings.lmSerial = sn; settings.save();
-  g_state.serial = sn;
-  Serial.printf("[lm] auto-discovered serial %s\n", sn);
+  if (settings.lmSerial.isEmpty()) {
+    const char* sn = arr[0]["serialNumber"] | "";
+    if (!*sn) return;
+    settings.lmSerial = sn; settings.save();
+    { StateLock _l; g_state.serial = sn; }
+    Serial.printf("[lm] auto-discovered serial %s\n", sn);
+  }
+  for (JsonObjectConst t : arr) {
+    if (settings.lmSerial != (t["serialNumber"] | "")) continue;
+    const char* tok = t["bleAuthToken"] | "";
+    Serial.printf("[lm] bluetooth key %s\n", *tok ? "received" : "missing");
+    if (*tok) {
+      lmble::setTarget(settings.lmSerial, tok);
+      if (settings.bleToken != tok) { settings.bleToken = tok; settings.save(); }   // for offline boots
+    }
+    break;
+  }
 }
 
 static uint8_t dayBit(const char* d) {
@@ -288,11 +355,12 @@ static uint8_t dayBit(const char* d) {
   return 0;
 }
 
-static void pollSlowState() {
+// Returns false if any of the reads failed, so the caller can retry sooner.
+static bool pollSlowState() {
   String base = "/things/" + settings.lmSerial;
   // Fetch into locals first; lock only around the swap into g_state.
   std::vector<WakeSched> sched; std::vector<Firmware> fws;
-  bool gotSched=false, gotFw=false;
+  bool gotSched=false, gotFw=false, gotStats=false;
   { JsonDocument r;
     if (httpJson("GET", base+"/scheduling", "", &r, true) == 200) {
       StateLock _l;
@@ -333,6 +401,7 @@ static void pollSlowState() {
       JsonObjectConst o = r["output"];
       g_state.totalCoffee = o["totalCoffee"] | g_state.totalCoffee;
       g_state.totalFlush  = o["totalFlush"]  | g_state.totalFlush;
+      gotStats=true;
     }
   }
   { StateLock _l;
@@ -342,6 +411,7 @@ static void pollSlowState() {
   Serial.printf("[lm] slow poll: sched=%u fw=%u coffee=%d\n",
                 g_state.schedules.size(), g_state.firmwares.size(), g_state.totalCoffee);
   changed();
+  return gotSched && gotFw && gotStats;
 }
 
 static bool sendCommand(const char* cmd, JsonDocument& body) {
@@ -416,23 +486,157 @@ bool startBackflush() {
   g_bfReqIgnoreUntil = 0;            // fresh arm — accept cloud confirms again
   changed(); enq(Cmd::Backflush); return true;
 }
+void acceptPolicy() {
+  { StateLock _l; g_state.policyAccept = State::PolicyAccept::Sending; }
+  changed(); enq(Cmd::AcceptPolicy);
+}
 void reconnect()            { g_wantReconnect = true; }
+
+// ── BLE shot counter → state (called from the lm_ble task) ─────────────────
+void bleLink(bool live) {
+  StateLock _l;
+  g_bleLive = live;
+  if (!live) g_state.coffeeTempLive = 0;  // only trust it while the link is up
+  if (!live && g_bleBrewing) {
+    // lost the link mid-shot: hand back to the cloud and resync now
+    g_bleBrewing = false;
+    g_state.brewingStartMs = 0;
+    if (g_state.machine == MachineStatus::Brewing) g_state.machine = MachineStatus::PoweredOn;
+    g_forcePoll = true;
+  }
+  changed();
+}
+// Without the cloud nobody reports boiler status words — derive READY /
+// HEATING from the live temperature. Call under StateLock.
+static void deriveCoffeeStatus() {
+  if (g_state.net >= Net::AuthOk) return;          // cloud's own status wins
+  if (g_state.machine == MachineStatus::StandBy) { g_state.coffeeStatus = BoilerStatus::StandBy; return; }
+  if (g_state.coffeeTempLive > 0 && g_state.coffeeTarget > 0)
+    g_state.coffeeStatus = (g_state.coffeeTempLive >= g_state.coffeeTarget - 1.5f)
+                           ? BoilerStatus::Ready : BoilerStatus::HeatingUp;
+}
+void bleCoffeeTemp(float c) {
+  StateLock _l;
+  if (g_bleLive && c > 0) { g_state.coffeeTempLive = c; deriveCoffeeStatus(); changed(); }
+}
+void bleMachineMode(const char* mode) {
+  StateLock _l;
+  if (!strcmp(mode, "StandBy")) {
+    g_state.machine = MachineStatus::StandBy;
+  } else if (!strcmp(mode, "BrewingMode") || !strcmp(mode, "EcoMode")) {
+    if (g_state.machine != MachineStatus::Brewing) g_state.machine = MachineStatus::PoweredOn;
+  } else return;
+  deriveCoffeeStatus();
+  changed();
+}
+void bleBoilers(float target, float current, int steam) {
+  StateLock _l;
+  if (target > 0 && !pending(Cmd::CoffeeTemp)) g_state.coffeeTarget = target;
+  if (current > 0) g_state.coffeeTempLive = current;
+  if (steam >= 0) {
+    g_state.steamEnabled = steam;
+    if (g_state.net < Net::AuthOk)
+      g_state.steamStatus = steam ? BoilerStatus::Ready : BoilerStatus::Off;
+  }
+  deriveCoffeeStatus();
+  changed();
+}
+void bleBrewUpdate(float sec, bool backflush) {
+  if (backflush) return;                  // cleaning pulses aren't shots
+  StateLock _l;
+  // The machine's own timer: start = now − elapsed. Keep the earliest
+  // estimate — later ones only carry more radio/queue latency.
+  int64_t start = nowEpochMs() - (int64_t)(sec * 1000.f);
+  bool first = !g_bleBrewing;
+  if (first || start < g_state.brewingStartMs) g_state.brewingStartMs = start;
+  g_bleBrewing    = true;
+  g_state.machine = MachineStatus::Brewing;
+  if (first) Serial.printf("[ble] brewing (machine timer %.2fs)\n", sec);
+  changed();
+}
+void bleBrewStop(float sec, bool flush) {
+  StateLock _l;
+  if (!g_bleBrewing && g_state.machine != MachineStatus::Brewing) return;
+  g_bleBrewing           = false;
+  g_state.brewingStartMs = 0;
+  g_state.lastBrewSec    = sec;           // the machine's exact time — UI freezes on it
+  if (!flush) {                           // a rinse isn't "the last shot"
+    g_state.lastShotSec  = sec;
+    g_state.lastShotAtMs = nowEpochMs();
+  }
+  if (g_state.machine == MachineStatus::Brewing) g_state.machine = MachineStatus::PoweredOn;
+  changed();
+}
 void uiTick()               { flushDebounced(); }
+
+// Same command over the direct Bluetooth link — no cloud round trip. False
+// (link down, timeout, machine refused) means: fall back to the cloud.
+static bool viaBle(const char* json) {
+  if (!lmble::live()) return false;
+  uint32_t t0 = millis();
+  bool ok = lmble::command(json);
+  Serial.printf("[ble] cmd %s -> %s (%u ms)\n", json, ok ? "ok" : "FAILED, using cloud",
+                (unsigned)(millis() - t0));
+  return ok;
+}
+
+// The Bluetooth form of a command, if the machine accepts it over BLE
+// (power, steam on/off, coffee temp). False: cloud-only command.
+static bool bleJson(const QItem& i, char* bj, size_t n) {
+  switch (i.c) {
+    case Cmd::Power:
+      snprintf(bj, n, R"({"name":"MachineChangeMode","parameter":{"mode":"%s"}})",
+               i.b ? "BrewingMode" : "StandBy");
+      return true;
+    case Cmd::Steam:
+      snprintf(bj, n,
+               R"({"name":"SettingBoilerEnable","parameter":{"identifier":"SteamBoiler","state":%s}})",
+               i.b ? "true" : "false");
+      return true;
+    case Cmd::CoffeeTemp:
+      snprintf(bj, n,
+               R"({"name":"SettingBoilerTarget","parameter":{"identifier":"CoffeeBoiler1","value":%.1f}})",
+               roundf(i.f*10)/10);
+      return true;
+    default: return false;
+  }
+}
+
+// No cloud (no WiFi / no internet / not signed in yet): send what Bluetooth
+// can carry now; keep cloud-only commands queued for when the cloud is back.
+static void drainOffline() {
+  if (!g_q || g_state.net >= Net::AuthOk || !lmble::live()) return;
+  char bj[160];
+  for (UBaseType_t n = uxQueueMessagesWaiting(g_q); n > 0; --n) {
+    QItem qi;
+    if (xQueueReceive(g_q, &qi, 0) != pdTRUE) break;
+    if (bleJson(qi, bj, sizeof bj)) {
+      if (!viaBle(bj)) Serial.println("[ble] offline command failed; dropped");
+    } else {
+      xQueueSend(g_q, &qi, 0);              // cloud-only: wait for the cloud
+    }
+  }
+}
 
 static void execCmd(const QItem& i){
   JsonDocument b;
+  char bj[160];
+  if (bleJson(i, bj, sizeof bj) && viaBle(bj)) return;   // fast path, no cloud round trip
   switch(i.c){
-    case Cmd::Power:      b["mode"]=i.b?"BrewingMode":"StandBy";
-                          sendCommand("CoffeeMachineChangeMode",b); break;
-    case Cmd::Steam:      b["boilerIndex"]=1; b["enabled"]=i.b;
-                          sendCommand("CoffeeMachineSettingSteamBoilerEnabled",b); break;
+    case Cmd::Power:
+      b["mode"]=i.b?"BrewingMode":"StandBy";
+      sendCommand("CoffeeMachineChangeMode",b); break;
+    case Cmd::Steam:
+      b["boilerIndex"]=1; b["enabled"]=i.b;
+      sendCommand("CoffeeMachineSettingSteamBoilerEnabled",b); break;
     case Cmd::SteamLevel:{
       char lv[8]; snprintf(lv,sizeof lv,"Level%d",(int)i.f);
       b["boilerIndex"]=1; b["targetLevel"]=lv;
       sendCommand("CoffeeMachineSettingSteamBoilerTargetLevel",b); break;
     }
-    case Cmd::CoffeeTemp: b["boilerIndex"]=1; b["targetTemperature"]=roundf(i.f*10)/10;
-                          sendCommand("CoffeeMachineSettingCoffeeBoilerTargetTemperature",b); break;
+    case Cmd::CoffeeTemp:
+      b["boilerIndex"]=1; b["targetTemperature"]=roundf(i.f*10)/10;
+      sendCommand("CoffeeMachineSettingCoffeeBoilerTargetTemperature",b); break;
     case Cmd::PreMode:    b["mode"]=preModeStr((PreMode)(uint8_t)i.f);
                           sendCommand("CoffeeMachinePreBrewingChangeMode",b); break;
     case Cmd::PreBrewTimes:{
@@ -446,9 +650,23 @@ static void execCmd(const QItem& i){
       sendCommand("CoffeeMachineSettingSmartStandBy",b); break;
     case Cmd::Backflush:  b["enabled"]=true;
                           sendCommand("CoffeeMachineBackFlushStartCleaning",b); break;
+    case Cmd::AcceptPolicy: {
+      b["profilePolicy"]    = false;
+      b["commercialPolicy"] = false;
+      String s; serializeJson(b, s);
+      int code = httpJson("PUT", "/users/policy", s, nullptr, true);
+      Serial.printf("[lm] PUT /users/policy -> %d\n", code);
+      bool ok = code >= 200 && code < 300;
+      { StateLock _l;
+        g_state.policyAccept = ok ? State::PolicyAccept::Idle : State::PolicyAccept::Failed; }
+      changed();
+      if (ok) { g_dashOk = false; g_nextPoll = 0; g_nextSlowPoll = 0; }   // refetch now
+      break;
+    }
     case Cmd::Reconnect:
       g_ws.disconnect(); WiFi.disconnect(true,false);
       g_access=""; g_refresh=""; g_registered=false; g_wsSubscribed=false;
+      g_dashOk=false; g_wifiBeganAt=0; g_wifiUpAt=0;
       g_nextWifiTry=0; g_nextPoll=0; g_nextSlowPoll=0; g_nextWsTry=0;
       setNet(Net::Down,"reconnect");
       break;
@@ -547,27 +765,51 @@ static void wsStart() {
 }
 
 // ── lifecycle ────────────────────────────────────────────────────────────────
+// Non-blocking: the cloud task keeps looping (and draining Bluetooth commands)
+// while WiFi associates and SNTP syncs.
 static bool ensureWifi() {
-  if (WiFi.status() == WL_CONNECTED) return true;
+  if (WiFi.status() == WL_CONNECTED) {
+    g_wifiBeganAt = 0;
+    if (!g_wifiUpAt) {
+      g_wifiUpAt = millis();
+      Serial.printf("[wifi] up %s\n", WiFi.localIP().toString().c_str());
+      configTzTime(cfg::timeZoneChoice(settings.timeZoneIndex).posix, cfg::NTP_POOL);
+      setNet(Net::WifiUp, WiFi.localIP().toString());
+    }
+    // Request signing needs the real time: wait for SNTP (or 15 s, then try
+    // with whatever clock we have — the hardware RTC is usually close).
+    // COMPLETED is reported once, then the status resets — latch it.
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) g_timeSynced = true;
+    bool synced = g_timeSynced;
+    if (synced && !g_rtcWritten) {          // keep the RTC right for offline boots
+      g_rtcWritten = true;
+      time_t now = time(nullptr); struct tm utc; gmtime_r(&now, &utc);
+      if (M5.Rtc.isEnabled()) { M5.Rtc.setDateTime(&utc); Serial.println("[time] RTC updated from NTP"); }
+    }
+    return synced || millis() - g_wifiUpAt > 15000;
+  }
+  g_wifiUpAt = 0;
+  if (g_wifiBeganAt) {                      // still associating?
+    if (millis() - g_wifiBeganAt < 12000) return false;
+    g_wifiBeganAt = 0; g_nextWifiTry = millis() + 8000;     // timed out
+    return false;
+  }
   if (millis() < g_nextWifiTry) return false;
   Serial.printf("[wifi] connecting %s …\n", settings.wifiSsid.c_str());
   WiFi.mode(WIFI_STA);
   WiFi.begin(settings.wifiSsid.c_str(), settings.wifiPass.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000) delay(100);
-  if (WiFi.status() != WL_CONNECTED) { g_nextWifiTry = millis() + 8000; return false; }
-  Serial.printf("[wifi] up %s\n", WiFi.localIP().toString().c_str());
-  configTzTime(cfg::timeZoneChoice(settings.timeZoneIndex).posix, cfg::NTP_POOL);
-  // wait briefly for SNTP — request signing needs sane epoch
-  for (int i=0; i<40 && time(nullptr) < 1600000000; ++i) delay(250);
-  setNet(Net::WifiUp, WiFi.localIP().toString());
-  return true;
+  g_wifiBeganAt = millis();
+  return false;
 }
 
 static bool ensureAuth() {
   if (!g_registered) { if (!registerInstall()) return false; g_registered = true; }
   if (g_access.isEmpty()) { if (!signIn()) return false; }
-  else if (time(nullptr) + (time_t)cfg::TOKEN_REFRESH_SLOP_S > g_tokenExpiry) refreshTok();
+  else if (time(nullptr) + (time_t)cfg::TOKEN_REFRESH_SLOP_S > g_tokenExpiry) {
+    // A failed refresh must count as failed auth, or the loop re-runs the whole
+    // connect sequence (things, dashboard, WS restart) every pass with no back-off.
+    if (!refreshTok()) { g_access = ""; return false; }
+  }
   return true;
 }
 
@@ -599,32 +841,39 @@ void loop() {
       changed();
     }
   }
-  if (g_wantReconnect) { g_wantReconnect=false; execCmd({Cmd::Reconnect,0,0,false}); }
+  if (g_wantReconnect) { g_wantReconnect=false; g_nextAuthTry=0; execCmd({Cmd::Reconnect,0,0,false}); }
+  drainOffline();                         // Bluetooth commands don't wait for the cloud
   if (!ensureWifi()) { setNet(Net::Down, "wifi"); return; }
-  if (!ensureAuth()) return;
+  if (g_state.net < Net::AuthOk) {
+    // WiFi without internet makes every TLS attempt block for seconds — back off.
+    if (millis() < g_nextAuthTry) return;
+    if (!ensureAuth()) { g_nextAuthTry = millis() + 15000; return; }
+  } else if (!ensureAuth()) return;
   // Drain commands only once we can actually send them.
   QItem qi;
   while (g_q && xQueueReceive(g_q,&qi,0)==pdTRUE) execCmd(qi);
   if (g_state.net < Net::AuthOk) {
     setNet(Net::AuthOk, "");
-    discoverSerial();
+    fetchThings();
     pollDashboard();
-    pollSlowState();
+    bool slowOk = pollSlowState();
     g_nextPoll     = millis() + cfg::POLL_DASHBOARD_MS;
-    g_nextSlowPoll = millis() + cfg::POLL_SLOW_MS;
+    g_nextSlowPoll = millis() + (slowOk ? cfg::POLL_SLOW_MS : cfg::POLL_DASHBOARD_MS);
     wsStart();
   }
 
   g_ws.loop();
 
-  if (g_bfResync || millis() > g_nextPoll) {
+  if (g_bfResync || g_forcePoll || millis() > g_nextPoll) {
     g_nextPoll = millis() + cfg::POLL_DASHBOARD_MS;
-    if (g_bfResync || !g_wsSubscribed) pollDashboard();   // REST fallback
-    g_bfResync = false;
+    // REST fallback: when the WS is down, or until a dashboard fetch has
+    // succeeded at least once (WS only pushes on change).
+    if (g_bfResync || g_forcePoll || !g_wsSubscribed || !g_dashOk) pollDashboard();
+    g_bfResync = false; g_forcePoll = false;
   }
   if (millis() > g_nextSlowPoll) {
-    g_nextSlowPoll = millis() + cfg::POLL_SLOW_MS;
-    pollSlowState();
+    bool slowOk = pollSlowState();
+    g_nextSlowPoll = millis() + (slowOk ? cfg::POLL_SLOW_MS : cfg::POLL_DASHBOARD_MS);
   }
 }
 
