@@ -5,6 +5,8 @@
 #include "lm_cloud.h"
 #include "lm_ble.h"
 #include "ui.h"
+#include "shotlog.h"
+#include "ota.h"
 #include <sys/time.h>
 #include <time.h>
 
@@ -59,9 +61,12 @@ void setup() {
 
 void loop() {
   // serial debug shell: '0'..'3' force screen ('1'→brewing@24.7s), 's' screenshot,
-  // 'b' arm backflush (same as tapping START)
+  // 'b' arm backflush (same as tapping START), 't<grams>' set the target yield
+  // (as the Dial-In app does), 'u' check for / install a firmware update
   while (Serial.available()) {
     int c=Serial.read();
+    if (c=='t') { shotlog::setTarget(Serial.parseFloat()); continue; }
+    if (c=='u') { ota::request(); continue; }
     if (c>='0'&&c<='8') ui::debugScreen(c-'0', c=='1'?24.7f:0);
     else if (c=='d'||c=='l') ui::setDark(c=='d');
     else if (c=='b') lmcloud::startBackflush();

@@ -26,6 +26,8 @@ constexpr int KEY_Y  = H - KEY_H;
 
 // Network
 constexpr const char* LM_HOST   = "lion.lamarzocco.io";
+// Firmware updates over WiFi (ota.h): this fork's GitHub Pages site.
+constexpr const char* OTA_BASE  = "https://istrategeorge.github.io/strumento/ota/";
 constexpr const char* LM_API    = "https://lion.lamarzocco.io/api/customer-app";
 constexpr const char* NTP_POOL  = "pool.ntp.org";
 

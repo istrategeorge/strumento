@@ -105,7 +105,7 @@ static void handle(const Note& n) {
   }
   if (!d["BrewingUpdateGroup1Time"].isNull()) {
     bool backflush = d["BrewingUpdateGroup1Backflush"] | false;
-    if (backflush) shotlog::cancel();
+    if (backflush) { shotlog::cancel(); shotlog::backflushed(); }
     lmcloud::bleBrewUpdate(d["BrewingUpdateGroup1Time"].as<float>(), backflush);
   }
   if (!d["BrewingStoppedGroup1Time"].isNull()) {
@@ -164,6 +164,7 @@ static bool findMachine(const String& serial, NimBLEAddress& out) {
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setActiveScan(true);
   scan->setInterval(97); scan->setWindow(37);   // leave airtime for WiFi
+  scan->setMaxResults(0xFF);                    // the scale's background scan keeps none
   NimBLEScanResults r = scan->start(6, false);
   String suffix = "_" + serial;
   bool found = false;
@@ -223,6 +224,7 @@ static bool connectAndSubscribe(NimBLEClient* c, const NimBLEAddress& addr, cons
 static void task(void*) {
   NimBLEDevice::init("Strumento");        // the name the Dial-In app sees
   NimBLEDevice::setMTU(512);
+  shotlog::fsBegin();
   phonesync::begin();
   shotlog::onQueued([]{ phonesync::publish(); });
   NimBLEClient* c = NimBLEDevice::createClient();
@@ -275,6 +277,7 @@ static void task(void*) {
         g_status = "no machine";           // first cloud login discovers the serial
         nextTry = millis() + 2000;
       } else {
+        scale::pauseScan();                // the machine scan/connect needs the radio
         if (!haveAddr) { g_status = "searching"; haveAddr = findMachine(serial, addr); }
         if (!haveAddr) {
           Serial.println("[ble] machine not in range");

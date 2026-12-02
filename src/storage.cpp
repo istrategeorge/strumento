@@ -25,6 +25,8 @@ void Settings::load() {
   dimSec     = p_.getUChar("ds", 30);
   sleepMin   = p_.getUChar("sm", 2);
   bleTimer   = p_.getBool("bt", true);
+  yieldAlert = p_.getBool("ya", true);
+  bfEvery    = p_.getUChar("be", 40);
   instId   = p_.getString("iid", "");
   size_t n = p_.getBytes("epk", ecPriv, sizeof ecPriv);
   ecPrivValid = (n == sizeof ecPriv);
@@ -48,6 +50,8 @@ void Settings::save() {
   p_.putUChar ("ds", dimSec);
   p_.putUChar ("sm", sleepMin);
   p_.putBool  ("bt", bleTimer);
+  p_.putBool  ("ya", yieldAlert);
+  p_.putUChar ("be", bfEvery);
   p_.putString("iid", instId);
   if (ecPrivValid) p_.putBytes("epk", ecPriv, sizeof ecPriv);
   p_.end();

@@ -27,20 +27,21 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          # ESP-IDF 4.4 (Arduino as an IDF component) needs an older Python
+          python-version: "3.11"
 
       - uses: actions/cache@v4
         with:
           path: |
             ~/.platformio
             ~/.cache/pip
-          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini', 'sdkconfig.defaults') }}
 
       - name: Install PlatformIO
         run: pip install platformio esptool
 
       - name: Build firmware
-        run: pio run
+        run: pio run -e m5core2
 
       - name: Merge flash image into web/
         run: |
@@ -49,8 +50,18 @@ jobs:
             --flash_mode dio --flash_size 16MB \
             0x1000  .pio/build/m5core2/bootloader.bin \
             0x8000  .pio/build/m5core2/partitions.bin \
+            0xe000  .pio/build/m5core2/ota_data_initial.bin \
             0x10000 .pio/build/m5core2/firmware.bin
           ls -lh web/strumento-m5core2.bin
+
+      # Devices update themselves over WiFi from these (src/ota.cpp).
+      - name: Publish the over-the-air update
+        run: |
+          mkdir -p web/ota
+          cp .pio/build/m5core2/firmware.bin web/ota/firmware.bin
+          sed -n 's/.*STRUMENTO_VERSION "\(.*\)".*/\1/p' src/version.h > web/ota/version.txt
+          echo "version: $(cat web/ota/version.txt)"
+          test -s web/ota/version.txt
 
       - uses: actions/configure-pages@v5
         with:

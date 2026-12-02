@@ -1,7 +1,10 @@
 #include "shotlog.h"
 #include "scale.h"
+#include "dose.h"
+#include "storage.h"
 #include "lm_cloud.h"
 #include <Preferences.h>
+#include <SPIFFS.h>
 #include <time.h>
 #include <math.h>
 #include <algorithm>
@@ -15,36 +18,89 @@ static constexpr float    MIN_SECONDS = 5.0f;   // shorter = paddle blip, not a 
 static constexpr float    MIN_YIELD   = 1.0f;   // less = no cup / scale not in use
 static constexpr uint32_t TARE_MS     = 1000;   // after a tare, earlier readings are pre-tare
 static constexpr uint32_t BASE_MS     = 3000;   // starting weight must be read within this
+static constexpr float    DRIP_DEFAULT = 2.5f;  // after-drip before anything is learned
+static constexpr size_t   CURVE_MAX   = 120 * 1000 / CURVE_INTERVAL_MS;   // 2 minutes
 
 static SemaphoreHandle_t   g_mtx;
 static std::vector<Shot>   g_q;
 static uint32_t            g_nextId = 1;
 static std::function<void()> g_cb;
+static bool                g_fsOk = false;
 
-// current shot (lmble task only)
-static bool     g_active = false;
+// persistent extras
+static volatile float      g_target = 0;
+static volatile float      g_drip   = DRIP_DEFAULT;
+static volatile uint16_t   g_bfCount = 0;
+static uint64_t            g_bfSeenCleanMs = 0;
+
+// current shot (lmble task only, read by the UI)
+static volatile bool  g_active = false;
 static uint32_t g_startEpoch = 0, g_finalizeAt = 0;
-static float    g_startW = NAN, g_maxW = NAN, g_seconds = 0;
+static volatile float g_startW = NAN, g_maxW = NAN;
+static float    g_seconds = 0, g_wAtStop = NAN, g_shotTarget = 0;
 static uint32_t g_startMs = 0, g_baseFrom = 0;
+static volatile uint32_t g_alertSeq = 0;
+static bool     g_alerted = false;
+static int16_t  g_curve[CURVE_MAX][2];
+static size_t   g_curveN = 0;
+static uint32_t g_nextSample = 0;
 
 struct Lock { Lock(){ xSemaphoreTake(g_mtx, portMAX_DELAY); } ~Lock(){ xSemaphoreGive(g_mtx); } };
+
+static String curvePath(uint32_t id) { return "/c" + String(id); }
 
 static void persist() {   // call under Lock
   Preferences p; p.begin("shots", false);
   p.putUInt("next", g_nextId);
-  if (g_q.empty()) p.remove("q");
-  else p.putBytes("q", g_q.data(), g_q.size() * sizeof(Shot));
+  if (g_q.empty()) p.remove("q2");
+  else p.putBytes("q2", g_q.data(), g_q.size() * sizeof(Shot));
+  p.end();
+}
+
+static void persistExtras() {
+  Preferences p; p.begin("shots", false);
+  p.putFloat("tgt", g_target);
+  p.putFloat("drip", g_drip);
+  p.putUShort("bfn", g_bfCount);
+  p.putULong64("bfa", g_bfSeenCleanMs);
   p.end();
 }
 
 void begin() {
   g_mtx = xSemaphoreCreateMutex();
-  Preferences p; p.begin("shots", true);
+  Preferences p; p.begin("shots", false);
   g_nextId = p.getUInt("next", 1);
-  size_t n = p.getBytesLength("q") / sizeof(Shot);
-  if (n) { g_q.resize(n); p.getBytes("q", g_q.data(), n * sizeof(Shot)); }
+  p.remove("q");                      // pre-dose layout; never left non-empty in practice
+  size_t n = p.getBytesLength("q2") / sizeof(Shot);
+  if (n) { g_q.resize(n); p.getBytes("q2", g_q.data(), n * sizeof(Shot)); }
+  g_target = p.getFloat("tgt", 0);
+  g_drip   = p.getFloat("drip", DRIP_DEFAULT);
+  g_bfCount = p.getUShort("bfn", 0);
+  g_bfSeenCleanMs = p.getULong64("bfa", 0);
   p.end();
-  Serial.printf("[shots] %u waiting for the phone\n", (unsigned)g_q.size());
+  Serial.printf("[shots] %u waiting for the phone; target %.1f g, after-drip %.1f g, "
+                "%u shots since backflush\n", (unsigned)g_q.size(), g_target, g_drip, g_bfCount);
+}
+
+void fsBegin() {
+  uint32_t t0 = millis();
+  // formats the partition once, on first use; two open files is all we need
+  g_fsOk = SPIFFS.begin(true, "/spiffs", 2);
+  Serial.printf("[shots] curve storage %s (%lu ms)\n", g_fsOk ? "ready" : "FAILED",
+                (unsigned long)(millis() - t0));
+  if (!g_fsOk) return;
+  // Drop curves whose shot the phone already has (or that were never queued).
+  std::vector<uint32_t> keep;
+  { Lock _l; for (auto& s : g_q) keep.push_back(s.id); }
+  File root = SPIFFS.open("/");
+  std::vector<String> drop;
+  for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+    String name = f.name();
+    if (name.startsWith("/")) name = name.substring(1);
+    uint32_t id = name.startsWith("c") ? strtoul(name.c_str() + 1, nullptr, 10) : 0;
+    if (!id || std::find(keep.begin(), keep.end(), id) == keep.end()) drop.push_back("/" + name);
+  }
+  for (auto& d : drop) SPIFFS.remove(d);
 }
 
 static bool freshWeight(float& w) {
@@ -57,6 +113,11 @@ void start() {
   g_startMs = millis();
   time_t now = time(nullptr);
   g_startEpoch = now > 1700000000 ? (uint32_t)now : 0;
+  g_shotTarget = g_target;
+  g_alerted = false;
+  g_wAtStop = NAN;
+  g_curveN = 0; g_nextSample = g_startMs;
+  dose::shotStarted();
   // Tare the scale and start its timer (display only). The weight drops to zero
   // a moment later, so the starting weight is read after the tare has landed,
   // still well before the first drops reach the cup.
@@ -73,6 +134,8 @@ void stop(float sec) {
   if (!g_active || g_finalizeAt) return;
   g_seconds = sec;
   g_finalizeAt = millis() + SETTLE_MS;
+  float w;
+  if (!isnan(g_startW) && freshWeight(w)) g_wAtStop = w - g_startW;
   scale::shotStop();
 }
 
@@ -80,40 +143,118 @@ void cancel() {
   if (g_active) {
     Serial.println("[shots] cancelled (flush / backflush / link lost)");
     if (!g_finalizeAt) scale::shotStop();   // stop() already did
+    dose::shotEnded();
   }
   g_active = false; g_finalizeAt = 0;
 }
 
 bool recording() { return g_active; }
 
+static void saveCurve(uint32_t id) {
+  if (!g_fsOk || g_curveN == 0) return;
+  File f = SPIFFS.open(curvePath(id), FILE_WRITE);
+  if (!f) return;
+  uint16_t hdr[2] = { (uint16_t)g_curveN, CURVE_INTERVAL_MS };
+  f.write((const uint8_t*)hdr, sizeof hdr);
+  f.write((const uint8_t*)g_curve, g_curveN * sizeof g_curve[0]);
+  f.close();
+}
+
 static void finalize() {
   g_active = false; g_finalizeAt = 0;
+  dose::shotEnded();
   if (g_seconds < MIN_SECONDS) { Serial.printf("[shots] %.1fs — too short, ignored\n", g_seconds); return; }
   float y = (!isnan(g_startW) && !isnan(g_maxW)) ? g_maxW - g_startW : -1;
   if (y < MIN_YIELD) y = -1;
+
+  // After-drip: what still lands once the paddle is down. Learned slowly, so
+  // one late reaction doesn't swing the next alert.
+  if (y > 0 && !isnan(g_wAtStop)) {
+    float d = y - g_wAtStop;
+    if (d >= 0 && d < 10) {
+      g_drip = 0.7f * g_drip + 0.3f * d;
+      Serial.printf("[shots] after-drip %.1f g (learned %.1f g)\n", d, g_drip);
+    }
+  }
+  ++g_bfCount;
+  persistExtras();
+
+  float d = dose::take();
   Shot s{};
   {
     Lock _l;
-    s = { g_nextId++, g_startEpoch, g_seconds, y, lmcloud::state().coffeeTarget };
+    s = { g_nextId++, g_startEpoch, g_seconds, y, lmcloud::state().coffeeTarget,
+          d, g_shotTarget, (uint16_t)(y > 0 && g_fsOk ? g_curveN : 0), 0 };
     g_q.push_back(s);
-    if (g_q.size() > MAX_QUEUE) g_q.erase(g_q.begin());
+    if (g_q.size() > MAX_QUEUE) {
+      if (g_fsOk) SPIFFS.remove(curvePath(g_q.front().id));
+      g_q.erase(g_q.begin());
+    }
     persist();
   }
-  Serial.printf("[shots] #%u queued: %.1fs, %s%.1f g (%u waiting)\n", (unsigned)s.id, s.seconds,
-                y < 0 ? "no weight " : "", y < 0 ? 0 : y, (unsigned)pendingCount());
+  if (s.curveN) saveCurve(s.id);
+  Serial.printf("[shots] #%u queued: %.1fs, %s%.1f g out, %s%.1f g in, target %.1f g, "
+                "curve %u (%u waiting)\n", (unsigned)s.id, s.seconds,
+                y < 0 ? "no weight " : "", y < 0 ? 0 : y, d < 0 ? "no dose " : "", d < 0 ? 0 : d,
+                s.target, s.curveN, (unsigned)pendingCount());
   if (g_cb) g_cb();
 }
 
+// Machine backflushes aren't always seen over Bluetooth (the Core2 may be off),
+// so the cloud's last-cleaning time also resets the count.
+static void checkCloudClean() {
+  static uint32_t next = 0;
+  if (millis() < next) return;
+  next = millis() + 10000;
+  lmcloud::lockState();
+  uint64_t c = (uint64_t)lmcloud::state().lastCleanMs;
+  lmcloud::unlockState();
+  if (!c || c == g_bfSeenCleanMs) return;
+  if (g_bfSeenCleanMs && c > g_bfSeenCleanMs) {
+    g_bfCount = 0;
+    Serial.println("[shots] backflush reported by the cloud — shot count reset");
+  }
+  g_bfSeenCleanMs = c;
+  persistExtras();
+}
+
 void tick() {
+  dose::tick();
+  checkCloudClean();
   if (!g_active) return;
   float w;
   uint32_t now = millis();
-  if ((int32_t)(now - g_baseFrom) >= 0 && freshWeight(w)) {
+  bool fresh = freshWeight(w);
+  if ((int32_t)(now - g_baseFrom) >= 0 && fresh) {
     // first reading after the tare (or after a late scale connect) is the baseline
     if (isnan(g_startW) && now - g_startMs < BASE_MS) g_startW = w;
     if (!isnan(g_startW) && (isnan(g_maxW) || w > g_maxW)) g_maxW = w;
   }
-  if (g_finalizeAt && (int32_t)(millis() - g_finalizeAt) >= 0) finalize();
+  // curve: weight in the cup + the scale's own flow, 4× a second
+  if ((int32_t)(now - g_nextSample) >= 0 && g_curveN < CURVE_MAX) {
+    g_nextSample += CURVE_INTERVAL_MS;
+    float cw = (fresh && !isnan(g_startW)) ? w - g_startW : 0;
+    float cf = fresh ? scale::flow() : 0;
+    g_curve[g_curveN][0] = (int16_t)constrain(lroundf(cw * 10), -32000L, 32000L);
+    g_curve[g_curveN][1] = (int16_t)constrain(lroundf(cf * 100), -32000L, 32000L);
+    ++g_curveN;
+  }
+  // time to lower the paddle: target minus what will still drip in
+  if (!g_alerted && !g_finalizeAt && g_shotTarget > 0 && settings.yieldAlert &&
+      fresh && !isnan(g_startW) && w - g_startW >= g_shotTarget - g_drip) {
+    g_alerted = true;
+    g_alertSeq = g_alertSeq + 1;
+    Serial.printf("[shots] target alert at %.1f g (target %.1f, after-drip %.1f)\n",
+                  w - g_startW, g_shotTarget, g_drip);
+  }
+  if (g_finalizeAt && (int32_t)(now - g_finalizeAt) >= 0) finalize();
+}
+
+void backflushed() {
+  if (!g_bfCount) return;
+  g_bfCount = 0;
+  persistExtras();
+  Serial.println("[shots] backflush — shot count reset");
 }
 
 std::vector<Shot> pending(size_t max) {
@@ -123,15 +264,51 @@ std::vector<Shot> pending(size_t max) {
 }
 
 void ack(uint32_t upTo) {
-  Lock _l;
-  size_t before = g_q.size();
-  g_q.erase(std::remove_if(g_q.begin(), g_q.end(),
-                           [&](const Shot& s){ return s.id <= upTo; }), g_q.end());
-  if (g_q.size() != before) {
+  std::vector<uint32_t> gone;
+  {
+    Lock _l;
+    size_t before = g_q.size();
+    for (auto& s : g_q) if (s.id <= upTo) gone.push_back(s.id);
+    g_q.erase(std::remove_if(g_q.begin(), g_q.end(),
+                             [&](const Shot& s){ return s.id <= upTo; }), g_q.end());
+    if (g_q.size() == before) return;
     persist();
     Serial.printf("[shots] phone stored up to #%u (%u still waiting)\n", (unsigned)upTo, (unsigned)g_q.size());
   }
+  if (g_fsOk) for (uint32_t id : gone) SPIFFS.remove(curvePath(id));
 }
+
+std::string curveChunk(uint32_t id, size_t offset, size_t len) {
+  if (!g_fsOk) return {};
+  File f = SPIFFS.open(curvePath(id), FILE_READ);
+  if (!f || offset >= f.size()) return {};
+  f.seek(offset);
+  std::string out(std::min(len, (size_t)(f.size() - offset)), '\0');
+  size_t n = f.read((uint8_t*)&out[0], out.size());
+  out.resize(n);
+  return out;
+}
+
+void setTarget(float g) {
+  if (!(g >= 0 && g < 200)) return;
+  g_target = roundf(g * 10) / 10;
+  persistExtras();
+  Serial.printf("[shots] target yield %.1f g\n", g_target);
+}
+float target() { return g_target; }
+float drip()   { return g_drip; }
+
+float yieldNow() {
+  float w;
+  if (!g_active || isnan(g_startW) || !freshWeight(w)) return NAN;
+  return w - g_startW;
+}
+float flowNow() {
+  float w;
+  return (g_active && freshWeight(w)) ? scale::flow() : NAN;
+}
+uint32_t alertSeq() { return g_alertSeq; }
+uint16_t shotsSinceBackflush() { return g_bfCount; }
 
 size_t pendingCount() { Lock _l; return g_q.size(); }
 void onQueued(std::function<void()> cb) { g_cb = std::move(cb); }

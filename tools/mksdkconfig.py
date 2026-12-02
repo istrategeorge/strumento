@@ -16,6 +16,10 @@ override = {
   # 16 MB flash
   "CONFIG_ESPTOOLPY_FLASHSIZE_4MB": None, "CONFIG_ESPTOOLPY_FLASHSIZE_16MB": "y",
   "CONFIG_ESPTOOLPY_FLASHSIZE": '"16MB"',
+  # TLS buffers in PSRAM: each session needs ~40 KB, and with the cloud
+  # WebSocket plus three Bluetooth links internal RAM can't fit a second one
+  # (REST polls and update checks failed with "SSL - Memory allocation failed").
+  "CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC": None, "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC": "y",
 }
 lines = []
 for l in open(src, encoding="utf-8"):

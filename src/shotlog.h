@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <functional>
+#include <string>
 #include <vector>
 
 // Finished espresso shots waiting to be picked up by the Dial-In app.
@@ -10,9 +11,14 @@
 // so weighing beans, flushes and backflush never become shots.
 //   yield = (highest weight from start until 3 s after stop) − weight at start
 // At paddle up the scale is also tared and its timer started (paddle down stops
-// it); the starting weight is then read once the tare has landed (~1 s).
-// which also works when the cup wasn't tared, and survives lifting the cup
-// right after the shot. Queue lives in NVS, so it survives power-off.
+// it); the starting weight is then read once the tare has landed (~1 s). This
+// also works when the cup wasn't tared, and survives lifting the cup right
+// after the shot.
+//
+// Each shot also carries the dose weighed beforehand (dose.h), the target
+// yield set in the Dial-In app, and a weight/flow curve (4 samples a second,
+// kept in SPIFFS until the app has it). The queue lives in NVS, so it
+// survives power-off.
 namespace shotlog {
 
 struct Shot {
@@ -21,19 +27,41 @@ struct Shot {
   float    seconds;     // machine's own shot time
   float    yield;       // grams; < 0 = no usable weight
   float    tempC;       // coffee boiler target at the time
+  float    dose;        // grams weighed before the shot; < 0 = none
+  float    target;      // target yield in force; 0 = none
+  uint16_t curveN;      // samples in the stored curve; 0 = none
+  uint16_t _pad;
 };
 
+static constexpr uint16_t CURVE_INTERVAL_MS = 250;
+
 void begin();                         // load the queue (after settings.load())
+void fsBegin();                       // lmble task: mount SPIFFS (formats on first boot)
 // lmble task:
 void start();                         // brewing began (not backflush)
 void stop(float machineSeconds);      // brewing stopped (shot, not flush)
 void cancel();                        // flush / backflush / link lost
 void tick();                          // sample the scale, finalize after the settle window
+void backflushed();                   // a backflush ran: restart the shot count
 // any task:
 std::vector<Shot> pending(size_t max);   // oldest first
 void ack(uint32_t upToId);            // app stored everything ≤ id
 size_t pendingCount();
 bool recording();                     // between start and finalize
 void onQueued(std::function<void()> cb);   // new shot appended
+
+// Curve file of a queued shot: n × {int16 weight 0.1 g, int16 flow 0.01 g/s},
+// after a 4-byte header {uint16 n, uint16 interval ms}. Empty = none.
+std::string curveChunk(uint32_t id, size_t offset, size_t len);
+
+// Target yield (set by the app) and the alert that fires before it.
+void setTarget(float grams);          // 0 = none
+float target();
+float drip();                         // learned after-drip, grams
+float yieldNow();                     // grams in the cup during a shot; NAN = unknown
+float flowNow();                      // scale's flow during a shot; NAN = unknown
+uint32_t alertSeq();                  // bumps once per shot when it's time to stop
+
+uint16_t shotsSinceBackflush();
 
 }  // namespace shotlog

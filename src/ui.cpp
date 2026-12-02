@@ -18,6 +18,8 @@
 #include "scale.h"
 #include "shotlog.h"
 #include "phonesync.h"
+#include "dose.h"
+#include "ota.h"
 #include "storage.h"
 #include "keyboard.h"
 #include "fonts.h"
@@ -83,6 +85,7 @@ static bool     g_dimmed       = false;
 static uint32_t g_lastActivity = 0;
 static constexpr uint8_t DIM_OPTS[]   = {0,15,30,60,120};
 static constexpr uint8_t SLEEP_OPTS[] = {0,1,2,5,10,30};
+static constexpr uint8_t BF_OPTS[]    = {0,20,30,40,60,80,100};
 template<size_t N>
 static uint8_t nextOpt(const uint8_t (&a)[N], uint8_t cur){
   for(size_t i=0;i<N;++i) if(a[i]==cur) return a[(i+1)%N];
@@ -146,6 +149,10 @@ static String ago(int64_t atMs) {
   if (s<5400)   return String((int)(s/60))+"m";
   if (s<172800) return String((int)(s/3600))+"h";
   return String((int)(s/86400))+"d";
+}
+// "50" for whole grams, "50.5" otherwise
+static String grams(float g){
+  char b[12]; snprintf(b,sizeof b,(fabsf(g-roundf(g))<0.05f)?"%.0f":"%.1f",g); return b;
 }
 static String hhmm(int min){ char b[24]; snprintf(b,sizeof b,"%02d:%02d",min/60,min%60); return b; }
 
@@ -415,22 +422,31 @@ static void renderHome(const lmcloud::State& s){
 
   int  cleanDays = s.lastCleanMs ? (int)((epochMs()-s.lastCleanMs)/86400000) : -1;
   bool cleanDue  = cleanDays > 7;
-  if (s.lastShotSec>0){
-    char l[24],rb[24];
+  uint16_t sinceBf = shotlog::shotsSinceBackflush();
+  bool bfDue = settings.bfEvery && sinceBf >= settings.bfEvery;
+  // Left: the beans just weighed (and where the shot should land), else the
+  // last shot time.
+  char l[28] = "";
+  uint16_t lc = INK_40;
+  if (dose::pending()){
+    float tg = shotlog::target();
+    if (tg > 0) snprintf(l,sizeof l,"IN %.1f  OUT %s",dose::value(),grams(tg).c_str());
+    else        snprintf(l,sizeof l,"IN %.1f G",dose::value());
+    lc = BRASS;
+  } else if (s.lastShotSec>0){
     snprintf(l,sizeof l,"LAST  %.1fs",s.lastShotSec);
-    tracked(W/2-dotW/2-12,ly,l,1,INK_40,&F_LABEL_SM,middle_right);
-    // Shots not yet in the Dial-In app beat "N AGO" — worth knowing before
-    // switching the Core2 off.
-    size_t toSync = shotlog::pendingCount();
-    uint16_t rc = INK_40;
-    if (cleanDue)      { snprintf(rb,sizeof rb,"CLEAN  %dd",cleanDays); rc=LM_RED; }
-    else if (toSync)   { snprintf(rb,sizeof rb,"%u TO SYNC",(unsigned)toSync); rc=BRASS; }
-    else                 snprintf(rb,sizeof rb,"%s AGO",ago(s.lastShotAtMs).c_str());
-    tracked(W/2+dotW/2+12,ly,rb,1,rc,&F_LABEL_SM,middle_left);
-  } else if (cleanDue){
-    char rb[24]; snprintf(rb,sizeof rb,"CLEAN  %dd",cleanDays);
-    tracked(W/2+dotW/2+12,ly,rb,1,LM_RED,&F_LABEL_SM,middle_left);
   }
+  if (*l) tracked(W/2-dotW/2-12,ly,l,1,lc,&F_LABEL_SM,middle_right);
+  // Right: maintenance first, then shots not yet in the Dial-In app (worth
+  // knowing before switching the Core2 off), then how long since the last one.
+  char rb[24] = "";
+  uint16_t rc = INK_40;
+  size_t toSync = shotlog::pendingCount();
+  if (bfDue)         { snprintf(rb,sizeof rb,"BACKFLUSH  %u",(unsigned)sinceBf); rc=LM_RED; }
+  else if (cleanDue) { snprintf(rb,sizeof rb,"CLEAN  %dd",cleanDays); rc=LM_RED; }
+  else if (toSync)   { snprintf(rb,sizeof rb,"%u TO SYNC",(unsigned)toSync); rc=BRASS; }
+  else if (s.lastShotSec>0) snprintf(rb,sizeof rb,"%s AGO",ago(s.lastShotAtMs).c_str());
+  if (*rb) tracked(W/2+dotW/2+12,ly,rb,1,rc,&F_LABEL_SM,middle_left);
 
   keys({
     { on?"STANDBY":"WAKE", [on]{ lmcloud::setPower(!on); } },
@@ -448,11 +464,14 @@ static void renderBrewing(const lmcloud::State& s){
             : s.brewingStartMs ? (epochMs()-s.brewingStartMs)/1000.0f : g_shotHold;
   if (sec<0) sec=0;
 
-  // haptic + tone cue at 25s and 30s — buzz once per threshold per shot
+  // haptic + tone cue at 25s and 30s — buzz once per threshold per shot.
+  // With a target yield and the scale on, the yield alert replaces them.
+  float target = shotlog::target();
+  bool  byYield = target>0 && settings.yieldAlert && scale::live();
   static int s_buzzedAt = -1;
   int isec = (int)sec;
   if (isec < s_buzzedAt) s_buzzedAt = -1;             // new shot started
-  if ((isec==25 || isec==30) && isec!=s_buzzedAt){
+  if (!byYield && (isec==25 || isec==30) && isec!=s_buzzedAt){
     s_buzzedAt = isec;
     M5.Power.setVibration(128); g_vibOffAt = millis()+40;
     M5.Speaker.tone(1800,60);
@@ -491,10 +510,27 @@ static void renderBrewing(const lmcloud::State& s){
   char frac[4]; snprintf(frac,sizeof frac,".%d",(int)(sec*10)%10);
   g_can.drawString(frac, cx+tw/2+2, cy+16);
 
-  // Scale connected: live weight in the cup instead of the "SECONDS" caption.
+  // Scale connected: weight in the cup (against the target, when one is set)
+  // and the scale's own flow rate, instead of the "SECONDS" caption.
   if (scale::live() && scale::weightAgeMs() < 1500){
-    char wb[16]; snprintf(wb,sizeof wb,"%.1f G",scale::weight());
-    tracked(cx,cy+40,wb,2,BRASS_HI,&F_LABEL,middle_center);
+    float y = shotlog::yieldNow();
+    if (isnan(y)) y = scale::weight();
+    char wb[24];
+    if (target>0) snprintf(wb,sizeof wb,"%.1f / %s G",y,grams(target).c_str());
+    else          snprintf(wb,sizeof wb,"%.1f G",y);
+    tracked(cx,cy+34,wb,2,BRASS_HI,&F_LABEL,middle_center);
+    float f = shotlog::flowNow();
+    if (!isnan(f)){
+      char fb[16]; snprintf(fb,sizeof fb,"%.1f G/S",f);
+      tracked(cx,cy+50,fb,2,INK_40,&F_LABEL_SM,middle_center);
+    }
+    // progress toward the target, just outside the readout; brass turns to
+    // lume once it's time to lower the paddle
+    if (target>0 && y>0){
+      float frac = constrain(y/target,0.f,1.f);
+      bool  go   = y >= target - shotlog::drip();
+      if (frac>0.005f) smoothArc(cx,cy,63,1.5f,-90,-90+360*frac, go?LUME:BRASS);
+    }
   } else {
     tracked(cx,cy+40,"SECONDS",4,INK_40,&F_LABEL_SM,middle_center);
   }
@@ -675,6 +711,14 @@ static void renderStats(const lmcloud::State& s){
     String v = n ? String(n)+" WAITING" : String("UP TO DATE");
     if (phonesync::connected()) v += "  PHONE";
     statRow(y,"dial-in sync",v, n?LM_RED:0); }                                y+=36;
+  statRow(y,"dose",          dose::pending() ? String(dose::value(),1)+" G" : String("-"),
+          dose::pending()?0:INK_40);                                            y+=36;
+  statRow(y,"target yield",  shotlog::target()>0 ? grams(shotlog::target())+" G" : String("NOT SET"),
+          shotlog::target()>0?0:INK_40);                                        y+=36;
+  statRow(y,"after-drip",    String(shotlog::drip(),1)+" G");                   y+=36;
+  { uint16_t n = shotlog::shotsSinceBackflush();
+    statRow(y,"since backflush", String(n)+" SHOTS",
+            settings.bfEvery && n>=settings.bfEvery ? LM_RED : 0); }            y+=36;
   for (auto& f : s.firmwares){
     String k = f.type; k.toLowerCase(); k += " fw";
     String v = f.version; if(f.status.length()) v += "  "+f.status;
@@ -777,6 +821,23 @@ static void renderSettings(){
     settings.bleTimer=!settings.bleTimer; settings.save();
     lmble::setEnabled(settings.bleTimer); g_dirty=true;
   }); y+=40;
+  // Buzz when the cup is about to reach the target yield set in Dial-In.
+  toggleRow(y,"YIELD ALERT",settings.yieldAlert,[]{
+    settings.yieldAlert=!settings.yieldAlert; settings.save(); g_dirty=true;
+  }); y+=40;
+  { String v = settings.bfEvery ? String(settings.bfEvery)+" SHOTS" : String("OFF");
+    cycleRow(y,"BACKFLUSH AFTER",v.c_str(),[]{
+      settings.bfEvery=nextOpt(BF_OPTS,settings.bfEvery); settings.save(); g_dirty=true;
+    }); } y+=40;
+  { using OS = ota::Status;
+    OS st = ota::status();
+    String v = st==OS::Checking   ? String("CHECKING")
+             : st==OS::UpToDate   ? String("UP TO DATE")
+             : st==OS::Available  ? String("INSTALL ")+ota::available().substring(0,6)
+             : st==OS::Installing ? String("UPDATING ")+ota::progress()+"%"
+             : st==OS::Failed     ? String("FAILED - RETRY")
+             :                      String("CHECK");
+    cycleRow(y,"UPDATE",v.c_str(),[]{ ota::request(); g_dirty=true; }); } y+=40;
   auto secLbl=[](uint8_t s)->String{ return s==0?"OFF":s<60?String(s)+"s":String(s/60)+"m"; };
   auto minLbl=[](uint8_t m)->String{ return m==0?"OFF":String(m)+"m"; };
   cycleRow(y,"DIM AFTER", secLbl(settings.dimSec).c_str(), []{
@@ -934,6 +995,21 @@ void tick(){
                      g_scr==Screen::Settings);
   bool swipeable  = (g_scr==Screen::Home);
   bool touched    = t.wasPressed() || t.isPressed() || t.wasReleased();
+
+  // ── target yield reached (minus after-drip): time to lower the paddle ──
+  static uint32_t s_alertSeq = shotlog::alertSeq();
+  uint32_t as = shotlog::alertSeq();
+  if (as != s_alertSeq){
+    s_alertSeq = as;
+    M5.Power.setVibration(200); g_vibOffAt = now+400;
+    M5.Speaker.tone(2400,220);
+    g_dirty=true;
+  }
+  // ── beans just weighed: wake the screen to show the dose ──
+  static bool s_dose=false;
+  bool dp = dose::pending();
+  if (dp && !s_dose){ noteActivity(); M5.Speaker.tone(1800,30); g_dirty=true; }
+  s_dose = dp;
 
   // ── activity / dim / auto-sleep ──
   static bool s_swallow=false;              // eat the touch that woke a dim screen

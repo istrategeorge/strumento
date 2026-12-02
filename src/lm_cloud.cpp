@@ -1,4 +1,5 @@
 #include "lm_cloud.h"
+#include "ota.h"
 #include "lm_crypto.h"
 #include "storage.h"
 #include "config.h"
@@ -854,6 +855,9 @@ void loop() {
   if (g_wantReconnect) { g_wantReconnect=false; g_nextAuthTry=0; execCmd({Cmd::Reconnect,0,0,false}); }
   drainOffline();                         // Bluetooth commands don't wait for the cloud
   if (!ensureWifi()) { setNet(Net::Down, "wifi"); return; }
+  // Firmware updates don't need the La Marzocco cloud, only WiFi.
+  ota::tick([]{ g_ws.disconnect(); g_wsSubscribed = false; },
+            []{ changed(); });
   if (g_state.net < Net::AuthOk) {
     // WiFi without internet makes every TLS attempt block for seconds — back off.
     if (millis() < g_nextAuthTry) return;

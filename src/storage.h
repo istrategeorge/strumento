@@ -15,6 +15,8 @@ struct Settings {
   uint8_t dimSec    = 30;    // backlight dim after N s idle (0 = never)
   uint8_t sleepMin  = 2;     // AXP power-off after N min idle (0 = never)
   bool   bleTimer   = true;  // shot timer over a direct Bluetooth link
+  bool   yieldAlert = true;  // buzz before the target yield (set in Dial-In)
+  uint8_t bfEvery   = 40;    // backflush reminder after N shots (0 = off)
   // crypto material — generated once, never shown
   String  instId;          // lowercase uuid
   uint8_t ecPriv[32];      // P-256 private scalar (raw big-endian)
