@@ -70,7 +70,12 @@ static void install(const std::function<void()>& freeNetwork, const std::functio
     int p = total > 0 ? (int)(100LL * cur / total) : 0;
     if (p != g_progress) { g_progress = p; changed(); }
   });
+  // The download + flash loop keeps core 0 busy for its whole length (~20 s), so
+  // the idle task there can't feed the task watchdog, which then aborts after
+  // 5 s mid-update. Watch the other core only while it runs.
+  disableCore0WDT();
   t_httpUpdate_return r = httpUpdate.update(tls, String(cfg::OTA_BASE) + "firmware.bin");
+  enableCore0WDT();
   // Success reboots inside update(); getting here means it didn't happen.
   Serial.printf("[ota] update failed (%d): %s\n", (int)r, httpUpdate.getLastErrorString().c_str());
   g_status = r == HTTP_UPDATE_NO_UPDATES ? Status::UpToDate : Status::Failed;
