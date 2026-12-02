@@ -75,7 +75,11 @@ static void startScan() {
   scan->setMaxResults(0);                    // callback only; keep nothing in RAM
   // 30 ms of every 150 ms: leaves the radio to WiFi and the live connections.
   scan->setInterval(240); scan->setWindow(48);
-  g_scanning = scan->start(0, onScanEnd, false);
+  // Short runs, cleared in between: during an active scan NimBLE keeps every
+  // device whose scan response hasn't arrived, and phones rotate their
+  // addresses, so one endless scan slowly ate the heap (~1 KB / 5 min).
+  scan->clearResults();
+  g_scanning = scan->start(30, onScanEnd, false);
 }
 
 void pauseScan() {

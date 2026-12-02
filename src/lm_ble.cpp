@@ -250,8 +250,9 @@ static void task(void*) {
       static uint32_t nextMem = 0;
       if (millis() > nextMem) {
         nextMem = millis() + 5 * 60 * 1000;
-        Serial.printf("[mem] heap %u, largest block %u, min ever %u\n",
-                      ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap());
+        Serial.printf("[mem] heap %u, largest block %u, min ever %u, psram %u\n",
+                      ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap(),
+                      ESP.getFreePsram());
       }
     }
     bool pumpOn = shotlog::recording() ||

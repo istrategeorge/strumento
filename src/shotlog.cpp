@@ -141,7 +141,10 @@ void stop(float sec) {
 
 void cancel() {
   if (g_active) {
-    Serial.println("[shots] cancelled (flush / backflush / link lost)");
+    float most = (!isnan(g_startW) && !isnan(g_maxW)) ? g_maxW - g_startW : NAN;
+    Serial.printf("[shots] cancelled (flush / backflush / link lost) after %.1f s, "
+                  "%s%.1f g in the cup, target %.1f g\n", (millis() - g_startMs) / 1000.0f,
+                  isnan(most) ? "no weight " : "", isnan(most) ? 0 : most, g_shotTarget);
     if (!g_finalizeAt) scale::shotStop();   // stop() already did
     dose::shotEnded();
   }
