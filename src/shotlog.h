@@ -58,8 +58,10 @@ std::string curveChunk(uint32_t id, size_t offset, size_t len);
 void setTarget(float grams);          // 0 = none
 float target();
 float drip();                         // learned after-drip, grams
+float reaction();                     // learned buzz -> paddle-down time, seconds
 float yieldNow();                     // grams in the cup during a shot; NAN = unknown
 float flowNow();                      // scale's flow during a shot; NAN = unknown
+bool alerted();                       // this shot's alert has fired
 uint32_t alertSeq();                  // bumps once per shot when it's time to stop
 
 uint16_t shotsSinceBackflush();

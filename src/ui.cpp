@@ -528,7 +528,7 @@ static void renderBrewing(const lmcloud::State& s){
     // lume once it's time to lower the paddle
     if (target>0 && y>0){
       float frac = constrain(y/target,0.f,1.f);
-      bool  go   = y >= target - shotlog::drip();
+      bool  go   = shotlog::alerted() || y >= target - shotlog::drip();
       if (frac>0.005f) smoothArc(cx,cy,63,1.5f,-90,-90+360*frac, go?LUME:BRASS);
     }
   } else {
@@ -716,6 +716,7 @@ static void renderStats(const lmcloud::State& s){
   statRow(y,"target yield",  shotlog::target()>0 ? grams(shotlog::target())+" G" : String("NOT SET"),
           shotlog::target()>0?0:INK_40);                                        y+=36;
   statRow(y,"after-drip",    String(shotlog::drip(),1)+" G");                   y+=36;
+  statRow(y,"reaction",      String(shotlog::reaction(),1)+" S");               y+=36;
   { uint16_t n = shotlog::shotsSinceBackflush();
     statRow(y,"since backflush", String(n)+" SHOTS",
             settings.bfEvery && n>=settings.bfEvery ? LM_RED : 0); }            y+=36;

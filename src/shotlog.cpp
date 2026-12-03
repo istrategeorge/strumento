@@ -19,6 +19,9 @@ static constexpr float    MIN_YIELD   = 1.0f;   // less = no cup / scale not in 
 static constexpr uint32_t TARE_MS     = 1000;   // after a tare, earlier readings are pre-tare
 static constexpr uint32_t BASE_MS     = 3000;   // starting weight must be read within this
 static constexpr float    DRIP_DEFAULT = 2.5f;  // after-drip before anything is learned
+static constexpr float    REACT_DEFAULT = 0.8f; // buzz -> paddle down, seconds, before learned
+static constexpr float    REACT_MIN = 0.2f, REACT_MAX = 2.5f;
+static constexpr float    FLOW_MAX  = 8.0f;     // g/s; above this the reading is noise
 static constexpr size_t   CURVE_MAX   = 120 * 1000 / CURVE_INTERVAL_MS;   // 2 minutes
 
 static SemaphoreHandle_t   g_mtx;
@@ -30,6 +33,7 @@ static bool                g_fsOk = false;
 // persistent extras
 static volatile float      g_target = 0;
 static volatile float      g_drip   = DRIP_DEFAULT;
+static volatile float      g_react  = REACT_DEFAULT;
 static volatile uint16_t   g_bfCount = 0;
 static uint64_t            g_bfSeenCleanMs = 0;
 
@@ -38,7 +42,7 @@ static volatile bool  g_active = false;
 static uint32_t g_startEpoch = 0, g_finalizeAt = 0;
 static volatile float g_startW = NAN, g_maxW = NAN;
 static float    g_seconds = 0, g_wAtStop = NAN, g_shotTarget = 0;
-static uint32_t g_startMs = 0, g_baseFrom = 0;
+static uint32_t g_startMs = 0, g_baseFrom = 0, g_alertMs = 0;
 static volatile uint32_t g_alertSeq = 0;
 static bool     g_alerted = false;
 static int16_t  g_curve[CURVE_MAX][2];
@@ -61,6 +65,7 @@ static void persistExtras() {
   Preferences p; p.begin("shots", false);
   p.putFloat("tgt", g_target);
   p.putFloat("drip", g_drip);
+  p.putFloat("rct", g_react);
   p.putUShort("bfn", g_bfCount);
   p.putULong64("bfa", g_bfSeenCleanMs);
   p.end();
@@ -75,11 +80,13 @@ void begin() {
   if (n) { g_q.resize(n); p.getBytes("q2", g_q.data(), n * sizeof(Shot)); }
   g_target = p.getFloat("tgt", 0);
   g_drip   = p.getFloat("drip", DRIP_DEFAULT);
+  g_react  = p.getFloat("rct", REACT_DEFAULT);
   g_bfCount = p.getUShort("bfn", 0);
   g_bfSeenCleanMs = p.getULong64("bfa", 0);
   p.end();
   Serial.printf("[shots] %u waiting for the phone; target %.1f g, after-drip %.1f g, "
-                "%u shots since backflush\n", (unsigned)g_q.size(), g_target, g_drip, g_bfCount);
+                "reaction %.2f s, %u shots since backflush\n", (unsigned)g_q.size(), g_target,
+                g_drip, g_react, g_bfCount);
 }
 
 void fsBegin() {
@@ -136,6 +143,15 @@ void stop(float sec) {
   g_finalizeAt = millis() + SETTLE_MS;
   float w;
   if (!isnan(g_startW) && freshWeight(w)) g_wAtStop = w - g_startW;
+  // Reaction: buzz to paddle down (as the machine reports it). Learned so the
+  // next buzz comes that much earlier; a stop long after the buzz isn't a reaction.
+  if (g_alerted) {
+    float rt = (millis() - g_alertMs) / 1000.0f;
+    if (rt >= REACT_MIN && rt <= REACT_MAX) {
+      g_react = 0.6f * g_react + 0.4f * rt;
+      Serial.printf("[shots] reaction %.2f s (learned %.2f s)\n", rt, g_react);
+    }
+  }
   scale::shotStop();
 }
 
@@ -242,13 +258,19 @@ void tick() {
     g_curve[g_curveN][1] = (int16_t)constrain(lroundf(cf * 100), -32000L, 32000L);
     ++g_curveN;
   }
-  // time to lower the paddle: target minus what will still drip in
+  // Time to lower the paddle: the target minus what still lands after the buzz,
+  // i.e. what flows in while you react plus what drips in once the paddle is down.
   if (!g_alerted && !g_finalizeAt && g_shotTarget > 0 && settings.yieldAlert &&
-      fresh && !isnan(g_startW) && w - g_startW >= g_shotTarget - g_drip) {
-    g_alerted = true;
-    g_alertSeq = g_alertSeq + 1;
-    Serial.printf("[shots] target alert at %.1f g (target %.1f, after-drip %.1f)\n",
-                  w - g_startW, g_shotTarget, g_drip);
+      fresh && !isnan(g_startW)) {
+    float flow = constrain(scale::flow(), 0.0f, FLOW_MAX);
+    float lead = flow * g_react + g_drip;
+    if (w - g_startW >= g_shotTarget - lead) {
+      g_alerted = true;
+      g_alertMs = now;
+      g_alertSeq = g_alertSeq + 1;
+      Serial.printf("[shots] target alert at %.1f g (target %.1f; %.1f g/s x %.2f s reaction "
+                    "+ %.1f g after-drip)\n", w - g_startW, g_shotTarget, flow, g_react, g_drip);
+    }
   }
   if (g_finalizeAt && (int32_t)(now - g_finalizeAt) >= 0) finalize();
 }
@@ -300,6 +322,7 @@ void setTarget(float g) {
 }
 float target() { return g_target; }
 float drip()   { return g_drip; }
+float reaction() { return g_react; }
 
 float yieldNow() {
   float w;
@@ -310,6 +333,7 @@ float flowNow() {
   float w;
   return (g_active && freshWeight(w)) ? scale::flow() : NAN;
 }
+bool alerted() { return g_active && g_alerted; }
 uint32_t alertSeq() { return g_alertSeq; }
 uint16_t shotsSinceBackflush() { return g_bfCount; }
 
