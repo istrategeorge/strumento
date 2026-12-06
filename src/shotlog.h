@@ -30,7 +30,10 @@ struct Shot {
   float    dose;        // grams weighed before the shot; < 0 = none
   float    target;      // target yield in force; 0 = none
   uint16_t curveN;      // samples in the stored curve; 0 = none
-  uint16_t _pad;
+  int8_t   preMode;     // pre-brew in force: 0 off, 1 pre-brewing, 2 pre-infusion; -1 = unknown
+  uint8_t  _pad;
+  float    preIn;       // pre-brew seconds In / Out, as the machine's settings name them
+  float    preOut;
 };
 
 static constexpr uint16_t CURVE_INTERVAL_MS = 250;

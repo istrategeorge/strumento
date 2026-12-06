@@ -42,6 +42,8 @@ static volatile bool  g_active = false;
 static uint32_t g_startEpoch = 0, g_finalizeAt = 0;
 static volatile float g_startW = NAN, g_maxW = NAN;
 static float    g_seconds = 0, g_wAtStop = NAN, g_shotTarget = 0;
+static int8_t   g_preMode = -1;
+static float    g_preIn = 0, g_preOut = 0;
 static uint32_t g_startMs = 0, g_baseFrom = 0, g_alertMs = 0;
 static volatile uint32_t g_alertSeq = 0;
 static bool     g_alerted = false;
@@ -56,10 +58,17 @@ static String curvePath(uint32_t id) { return "/c" + String(id); }
 static void persist() {   // call under Lock
   Preferences p; p.begin("shots", false);
   p.putUInt("next", g_nextId);
-  if (g_q.empty()) p.remove("q2");
-  else p.putBytes("q2", g_q.data(), g_q.size() * sizeof(Shot));
+  if (g_q.empty()) p.remove("q3");
+  else p.putBytes("q3", g_q.data(), g_q.size() * sizeof(Shot));
   p.end();
 }
+
+// Queue layout before pre-brew was recorded (NVS key "q2").
+struct ShotV2 {
+  uint32_t id, startEpoch;
+  float    seconds, yield, tempC, dose, target;
+  uint16_t curveN, _pad;
+};
 
 static void persistExtras() {
   Preferences p; p.begin("shots", false);
@@ -76,8 +85,19 @@ void begin() {
   Preferences p; p.begin("shots", false);
   g_nextId = p.getUInt("next", 1);
   p.remove("q");                      // pre-dose layout; never left non-empty in practice
-  size_t n = p.getBytesLength("q2") / sizeof(Shot);
-  if (n) { g_q.resize(n); p.getBytes("q2", g_q.data(), n * sizeof(Shot)); }
+  size_t n = p.getBytesLength("q3") / sizeof(Shot);
+  if (n) { g_q.resize(n); p.getBytes("q3", g_q.data(), n * sizeof(Shot)); }
+  // Shots still waiting from before pre-brew was recorded: keep them, pre-brew unknown.
+  size_t old = p.getBytesLength("q2") / sizeof(ShotV2);
+  if (old) {
+    std::vector<ShotV2> v(old);
+    p.getBytes("q2", v.data(), old * sizeof(ShotV2));
+    for (auto& o : v)
+      g_q.push_back({ o.id, o.startEpoch, o.seconds, o.yield, o.tempC, o.dose, o.target,
+                      o.curveN, -1, 0, 0, 0 });
+    std::sort(g_q.begin(), g_q.end(), [](const Shot& a, const Shot& b){ return a.id < b.id; });
+  }
+  p.remove("q2");
   g_target = p.getFloat("tgt", 0);
   g_drip   = p.getFloat("drip", DRIP_DEFAULT);
   g_react  = p.getFloat("rct", REACT_DEFAULT);
@@ -121,6 +141,13 @@ void start() {
   time_t now = time(nullptr);
   g_startEpoch = now > 1700000000 ? (uint32_t)now : 0;
   g_shotTarget = g_target;
+  // Pre-brew in force for this shot. Only the cloud reports it; until it has
+  // (offline since boot) it's unknown and the phone keeps the previous shot's.
+  lmcloud::lockState();
+  const auto& st = lmcloud::state();
+  g_preMode = st.preModesAvail ? (int8_t)st.preMode : -1;
+  g_preIn = st.preBrewIn; g_preOut = st.preBrewOut;
+  lmcloud::unlockState();
   g_alerted = false;
   g_wAtStop = NAN;
   g_curveN = 0; g_nextSample = g_startMs;
@@ -203,7 +230,8 @@ static void finalize() {
   {
     Lock _l;
     s = { g_nextId++, g_startEpoch, g_seconds, y, lmcloud::state().coffeeTarget,
-          d, g_shotTarget, (uint16_t)(y > 0 && g_fsOk ? g_curveN : 0), 0 };
+          d, g_shotTarget, (uint16_t)(y > 0 && g_fsOk ? g_curveN : 0),
+          g_preMode, 0, g_preIn, g_preOut };
     g_q.push_back(s);
     if (g_q.size() > MAX_QUEUE) {
       if (g_fsOk) SPIFFS.remove(curvePath(g_q.front().id));

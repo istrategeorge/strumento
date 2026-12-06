@@ -34,6 +34,11 @@ static std::string render() {
     o["d"]  = s.dose < 0 ? -1.0f : roundf(s.dose * 10) / 10;
     o["g"]  = roundf(s.target * 10) / 10;
     o["k"]  = s.curveN;
+    o["p"]  = s.preMode;
+    if (s.preMode > 0) {
+      o["pi"] = roundf(s.preIn * 10) / 10;
+      o["po"] = roundf(s.preOut * 10) / 10;
+    }
   }
   std::string out; serializeJson(d, out);
   return out;
