@@ -62,12 +62,14 @@ void setup() {
 void loop() {
   // serial debug shell: '0'..'3' force screen ('1'→brewing@24.7s), 's' screenshot,
   // 'b' arm backflush (same as tapping START), 't<grams>' set the target yield
-  // (as the Dial-In app does), 'u' check for / install a firmware update
+  // (as the Dial-In app does), 'g<setting>' set the grind base (likewise), '9' grind
+  // picker, 'u' check for / install a firmware update
   while (Serial.available()) {
     int c=Serial.read();
     if (c=='t') { shotlog::setTarget(Serial.parseFloat()); continue; }
     if (c=='u') { ota::request(); continue; }
-    if (c>='0'&&c<='8') ui::debugScreen(c-'0', c=='1'?24.7f:0);
+    if (c=='g') { shotlog::setGrindBase(Serial.parseFloat()); continue; }
+    if (c>='0'&&c<='9') ui::debugScreen(c-'0', c=='1'?24.7f:0);
     else if (c=='d'||c=='l') ui::setDark(c=='d');
     else if (c=='b') lmcloud::startBackflush();
     else if (c=='s') { vTaskSuspend(g_cloudTask); ui::screenshot(); vTaskResume(g_cloudTask); }

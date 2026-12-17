@@ -34,6 +34,8 @@ static bool                g_fsOk = false;
 static volatile float      g_target = 0;
 static volatile float      g_drip   = DRIP_DEFAULT;
 static volatile float      g_react  = REACT_DEFAULT;
+static volatile float      g_grindBase = 0;
+static volatile float      g_grindPick = NAN;
 static volatile uint16_t   g_bfCount = 0;
 static uint64_t            g_bfSeenCleanMs = 0;
 
@@ -58,16 +60,24 @@ static String curvePath(uint32_t id) { return "/c" + String(id); }
 static void persist() {   // call under Lock
   Preferences p; p.begin("shots", false);
   p.putUInt("next", g_nextId);
-  if (g_q.empty()) p.remove("q3");
-  else p.putBytes("q3", g_q.data(), g_q.size() * sizeof(Shot));
+  if (g_q.empty()) p.remove("q4");
+  else p.putBytes("q4", g_q.data(), g_q.size() * sizeof(Shot));
   p.end();
 }
 
-// Queue layout before pre-brew was recorded (NVS key "q2").
+// Earlier queue layouts: before pre-brew was recorded ("q2"), before grind ("q3").
 struct ShotV2 {
   uint32_t id, startEpoch;
   float    seconds, yield, tempC, dose, target;
   uint16_t curveN, _pad;
+};
+struct ShotV3 {
+  uint32_t id, startEpoch;
+  float    seconds, yield, tempC, dose, target;
+  uint16_t curveN;
+  int8_t   preMode;
+  uint8_t  _pad;
+  float    preIn, preOut;
 };
 
 static void persistExtras() {
@@ -85,19 +95,28 @@ void begin() {
   Preferences p; p.begin("shots", false);
   g_nextId = p.getUInt("next", 1);
   p.remove("q");                      // pre-dose layout; never left non-empty in practice
-  size_t n = p.getBytesLength("q3") / sizeof(Shot);
-  if (n) { g_q.resize(n); p.getBytes("q3", g_q.data(), n * sizeof(Shot)); }
-  // Shots still waiting from before pre-brew was recorded: keep them, pre-brew unknown.
+  size_t n = p.getBytesLength("q4") / sizeof(Shot);
+  if (n) { g_q.resize(n); p.getBytes("q4", g_q.data(), n * sizeof(Shot)); }
+  // Shots still waiting in an older layout: keep them, with what they lack unknown.
   size_t old = p.getBytesLength("q2") / sizeof(ShotV2);
   if (old) {
     std::vector<ShotV2> v(old);
     p.getBytes("q2", v.data(), old * sizeof(ShotV2));
     for (auto& o : v)
       g_q.push_back({ o.id, o.startEpoch, o.seconds, o.yield, o.tempC, o.dose, o.target,
-                      o.curveN, -1, 0, 0, 0 });
-    std::sort(g_q.begin(), g_q.end(), [](const Shot& a, const Shot& b){ return a.id < b.id; });
+                      o.curveN, -1, 0, 0, 0, -1 });
   }
-  p.remove("q2");
+  old = p.getBytesLength("q3") / sizeof(ShotV3);
+  if (old) {
+    std::vector<ShotV3> v(old);
+    p.getBytes("q3", v.data(), old * sizeof(ShotV3));
+    for (auto& o : v)
+      g_q.push_back({ o.id, o.startEpoch, o.seconds, o.yield, o.tempC, o.dose, o.target,
+                      o.curveN, o.preMode, 0, o.preIn, o.preOut, -1 });
+  }
+  std::sort(g_q.begin(), g_q.end(), [](const Shot& a, const Shot& b){ return a.id < b.id; });
+  p.remove("q2"); p.remove("q3");
+  g_grindBase = p.getFloat("grd", 0);
   g_target = p.getFloat("tgt", 0);
   g_drip   = p.getFloat("drip", DRIP_DEFAULT);
   g_react  = p.getFloat("rct", REACT_DEFAULT);
@@ -231,7 +250,7 @@ static void finalize() {
     Lock _l;
     s = { g_nextId++, g_startEpoch, g_seconds, y, lmcloud::state().coffeeTarget,
           d, g_shotTarget, (uint16_t)(y > 0 && g_fsOk ? g_curveN : 0),
-          g_preMode, 0, g_preIn, g_preOut };
+          g_preMode, 0, g_preIn, g_preOut, isnan(g_grindPick) ? -1.0f : (float)g_grindPick };
     g_q.push_back(s);
     if (g_q.size() > MAX_QUEUE) {
       if (g_fsOk) SPIFFS.remove(curvePath(g_q.front().id));
@@ -240,6 +259,13 @@ static void finalize() {
     persist();
   }
   if (s.curveN) saveCurve(s.id);
+  // The picked grind is now the one in use: the next prompt centres on it,
+  // even before the phone sends its own base.
+  if (!isnan(g_grindPick)) {
+    float g = g_grindPick;
+    g_grindPick = NAN;
+    setGrindBase(g);
+  }
   Serial.printf("[shots] #%u queued: %.1fs, %s%.1f g out, %s%.1f g in, target %.1f g, "
                 "curve %u (%u waiting)\n", (unsigned)s.id, s.seconds,
                 y < 0 ? "no weight " : "", y < 0 ? 0 : y, d < 0 ? "no dose " : "", d < 0 ? 0 : d,
@@ -351,6 +377,22 @@ void setTarget(float g) {
 float target() { return g_target; }
 float drip()   { return g_drip; }
 float reaction() { return g_react; }
+
+void setGrindBase(float g) {
+  if (!(g >= 0 && g < 100)) return;
+  g = roundf(g * 10) / 10;
+  if (g == g_grindBase) return;
+  g_grindBase = g;
+  Preferences p; p.begin("shots", false); p.putFloat("grd", g); p.end();
+  Serial.printf("[shots] grind base %.1f\n", g);
+}
+float grindBase() { return g_grindBase; }
+void pickGrind(float g) {
+  g_grindPick = isnan(g) ? NAN : roundf(g * 10) / 10;
+  if (isnan(g_grindPick)) Serial.println("[shots] grind: keep");
+  else Serial.printf("[shots] grind picked %.1f\n", (float)g_grindPick);
+}
+float pickedGrind() { return g_grindPick; }
 
 float yieldNow() {
   float w;

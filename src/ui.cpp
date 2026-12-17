@@ -76,6 +76,14 @@ static int      g_dragStartX = 0;
 static int      g_homePage   = 0;       // 0=dial 1=tally 2=clock
 static constexpr int HOME_PAGES = 3;
 static uint32_t g_vibOffAt   = 0;       // non-blocking haptic deadline
+static uint8_t  g_baseRot    = 1;       // display rotation as M5Unified set it up
+
+// Grind picker: offered over Home once the beans are weighed (or by tapping the
+// infoline), base -0.3 ... +0.3 around the grind the next shot would copy.
+static bool     g_grindOpen    = false;
+static uint32_t g_grindCloseAt = 0;
+static constexpr uint32_t GRIND_OPEN_MS = 45000;
+static constexpr int      GRIND_STEPS   = 3;     // each side, 0.1 apart
 
 // ── power / battery ─────────────────────────────────────────────────────────
 static constexpr uint8_t BRIGHT_FULL = 200, BRIGHT_DIM = 20;
@@ -132,6 +140,15 @@ static void autoSleep(){
 
 struct Btn { int x,y,w,h; std::function<void()> tap; };
 static std::vector<Btn> g_btns;
+
+static void applyFlip(){
+  M5.Display.setRotation(settings.flipScreen ? (g_baseRot+2)&3 : g_baseRot);
+}
+static void openGrind(){
+  if (shotlog::grindBase() <= 0) return;           // the app hasn't sent one yet
+  g_grindOpen=true; g_grindCloseAt=millis()+GRIND_OPEN_MS; g_dirty=true;
+}
+static void closeGrind(){ g_grindOpen=false; g_dirty=true; }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 static int64_t epochMs() {
@@ -428,15 +445,23 @@ static void renderHome(const lmcloud::State& s){
   // last shot time.
   char l[28] = "";
   uint16_t lc = INK_40;
+  float pick = shotlog::pickedGrind();
   if (dose::pending()){
     float tg = shotlog::target();
-    if (tg > 0) snprintf(l,sizeof l,"IN %.1f  OUT %s",dose::value(),grams(tg).c_str());
-    else        snprintf(l,sizeof l,"IN %.1f G",dose::value());
+    if (!isnan(pick)) snprintf(l,sizeof l,"IN %.1f  G %.1f",dose::value(),pick);
+    else if (tg > 0)  snprintf(l,sizeof l,"IN %.1f  OUT %s",dose::value(),grams(tg).c_str());
+    else              snprintf(l,sizeof l,"IN %.1f G",dose::value());
+    lc = BRASS;
+  } else if (!isnan(pick)){
+    snprintf(l,sizeof l,"NEXT  G %.1f",pick);
     lc = BRASS;
   } else if (s.lastShotSec>0){
     snprintf(l,sizeof l,"LAST  %.1fs",s.lastShotSec);
   }
   if (*l) tracked(W/2-dotW/2-12,ly,l,1,lc,&F_LABEL_SM,middle_right);
+  // tap the left of the infoline to pick the next shot's grind
+  if (shotlog::grindBase() > 0)
+    g_btns.push_back({0,ly-14,W/2-dotW/2-4,KEY_Y-(ly-14),[]{ openGrind(); }});
   // Right: maintenance first, then shots not yet in the Dial-In app (worth
   // knowing before switching the Core2 off), then how long since the last one.
   char rb[24] = "";
@@ -453,6 +478,42 @@ static void renderHome(const lmcloud::State& s){
     { "MACHINE", []{ g_scr=Screen::Controls; g_ctrlScroll=0; g_dirty=true; } },
     { "STATS",   []{ g_scr=Screen::Stats;    g_ctrlScroll=0; g_dirty=true; } },
   });
+}
+
+// ── GRIND — quick pick for the next shot ─────────────────────────────────────
+static void renderGrind(const lmcloud::State& s){
+  g_can.fillScreen(BG()); vignette(); g_btns.clear();
+  header(s);
+  float base = shotlog::grindBase(), pick = shotlog::pickedGrind();
+  tracked(W/2,36,"GRIND",4,FG(),&F_LABEL,top_center);
+  char sub[40];
+  if (dose::pending()) snprintf(sub,sizeof sub,"IN %.1f G   LAST %.1f",dose::value(),base);
+  else                 snprintf(sub,sizeof sub,"LAST %.1f",base);
+  tracked(W/2,62,sub,1,INK_40,&F_LABEL_SM,top_center);
+
+  const int n=2*GRIND_STEPS+1, gap=4, tw=(W-12-(n-1)*gap)/n, th=76, ty=88;
+  const int x0=(W-(n*tw+(n-1)*gap))/2;
+  for(int i=0;i<n;++i){
+    int d=i-GRIND_STEPS;
+    float v=roundf((base+d*0.1f)*10)/10;
+    if (v<0) continue;
+    int x=x0+i*(tw+gap);
+    bool sel = isnan(pick) ? d==0 : fabsf(v-pick)<0.05f;
+    uint16_t fg = sel ? PAPER : FG();
+    if (sel) g_can.fillSmoothRoundRect(x,ty,tw,th,6,LM_RED);
+    else { g_can.fillSmoothRoundRect(x,ty,tw,th,6,FACE()); g_can.drawRoundRect(x,ty,tw,th,6,BRASS); }
+    char vb[8]; snprintf(vb,sizeof vb,"%.1f",v);
+    g_can.setFont(&F_NUM_MD);
+    const lgfx::IFont* vf = g_can.textWidth(vb) <= tw-6 ? (const lgfx::IFont*)&F_NUM_MD : &F_LABEL;
+    g_can.setFont(vf); g_can.setTextColor(fg); g_can.setTextDatum(middle_center);
+    g_can.drawString(vb, x+tw/2, ty+th/2-9);
+    char db[8];
+    if (d==0) snprintf(db,sizeof db,"SAME"); else snprintf(db,sizeof db,"%+.1f",d*0.1f);
+    tracked(x+tw/2, ty+th-14, db, 0, sel?PAPER:INK_40, &F_LABEL_SM, middle_center);
+    g_btns.push_back({x,ty,tw,th,[d,v]{ shotlog::pickGrind(d==0?NAN:v); closeGrind(); }});
+  }
+  tracked(W/2,ty+th+16,"FOR THE NEXT SHOT",2,INK_40,&F_LABEL_SM,middle_center);
+  keys({{ "CLOSE", []{ closeGrind(); } }});
 }
 
 // ── BREWING — the chronograph ────────────────────────────────────────────────
@@ -805,6 +866,11 @@ static void renderSettings(){
   toggleRow(y,"FAHRENHEIT",settings.fahrenheit,[]{
     settings.fahrenheit=!settings.fahrenheit; settings.save(); g_dirty=true;
   }); y+=40;
+  // Upside down, for mounting the Core2 the other way round.
+  toggleRow(y,"FLIP SCREEN",settings.flipScreen,[]{
+    settings.flipScreen=!settings.flipScreen; settings.save();
+    applyFlip(); g_dirty=true;
+  }); y+=40;
   settingRow(y,"timezone", cfg::timeZoneChoice(settings.timeZoneIndex).label, false, []{
     settings.timeZoneIndex = (settings.timeZoneIndex + 1) % cfg::TIME_ZONE_COUNT;
     settings.save();
@@ -903,8 +969,9 @@ static void render(){
       g_shotHoldUntil=0; g_scr=Screen::Home;
     }
   }
+  if (g_scr!=Screen::Home) g_grindOpen=false;      // e.g. the shot started
   switch(g_scr){
-    case Screen::Home:     renderHome(s);     break;
+    case Screen::Home:     if (g_grindOpen) renderGrind(s); else renderHome(s); break;
     case Screen::Brewing:  renderBrewing(s);  break;
     case Screen::Controls: renderControls(s); break;
     case Screen::Settings: renderSettings();  break;
@@ -920,6 +987,8 @@ void begin(){
   g_can.setPsram(true);
   g_can.setColorDepth(16);
   g_can.createSprite(W,H);
+  g_baseRot = M5.Display.getRotation();
+  applyFlip();
   M5.Display.setBrightness(BRIGHT_FULL);
   g_lastActivity = millis();
   // Parse VLW headers once; setFont(&F_*) is then a pointer swap.
@@ -975,7 +1044,9 @@ void debugScreen(int n,float arg){
   g_dbgOn      = (n==4||n==6||n==7);
   g_homePage   = (n==6)?1:(n==7)?2:0;
   g_ctrlScroll = 0;
-  g_scr = (n==4||n==6||n==7)?Screen::Home
+  g_grindOpen = (n==9);
+  if (n==9) g_grindCloseAt = millis()+GRIND_OPEN_MS;
+  g_scr = (n==4||n==6||n==7||n==9)?Screen::Home
         : (n==5)?Screen::Stats
         : (n==8)?Screen::Settings : (Screen)n;
   render();
@@ -994,7 +1065,7 @@ void tick(){
   auto t=M5.Touch.getDetail();
   bool scrollable = (g_scr==Screen::Controls || g_scr==Screen::Stats ||
                      g_scr==Screen::Settings);
-  bool swipeable  = (g_scr==Screen::Home);
+  bool swipeable  = (g_scr==Screen::Home && !g_grindOpen);
   bool touched    = t.wasPressed() || t.isPressed() || t.wasReleased();
 
   // ── target yield reached (minus after-drip): time to lower the paddle ──
@@ -1009,8 +1080,9 @@ void tick(){
   // ── beans just weighed: wake the screen to show the dose ──
   static bool s_dose=false;
   bool dp = dose::pending();
-  if (dp && !s_dose){ noteActivity(); M5.Speaker.tone(1800,30); g_dirty=true; }
+  if (dp && !s_dose){ noteActivity(); M5.Speaker.tone(1800,30); openGrind(); g_dirty=true; }
   s_dose = dp;
+  if (g_grindOpen && (int32_t)(now-g_grindCloseAt)>=0) closeGrind();
 
   // ── activity / dim / auto-sleep ──
   static bool s_swallow=false;              // eat the touch that woke a dim screen

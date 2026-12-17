@@ -17,6 +17,7 @@ struct Settings {
   bool   bleTimer   = true;  // shot timer over a direct Bluetooth link
   bool   yieldAlert = true;  // buzz before the target yield (set in Dial-In)
   uint8_t bfEvery   = 40;    // backflush reminder after N shots (0 = off)
+  bool   flipScreen = false; // screen (and touch) turned 180°
   // crypto material — generated once, never shown
   String  instId;          // lowercase uuid
   uint8_t ecPriv[32];      // P-256 private scalar (raw big-endian)

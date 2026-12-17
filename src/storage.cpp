@@ -27,6 +27,7 @@ void Settings::load() {
   bleTimer   = p_.getBool("bt", true);
   yieldAlert = p_.getBool("ya", true);
   bfEvery    = p_.getUChar("be", 40);
+  flipScreen = p_.getBool("fs", false);
   instId   = p_.getString("iid", "");
   size_t n = p_.getBytes("epk", ecPriv, sizeof ecPriv);
   ecPrivValid = (n == sizeof ecPriv);
@@ -52,6 +53,7 @@ void Settings::save() {
   p_.putBool  ("bt", bleTimer);
   p_.putBool  ("ya", yieldAlert);
   p_.putUChar ("be", bfEvery);
+  p_.putBool  ("fs", flipScreen);
   p_.putString("iid", instId);
   if (ecPrivValid) p_.putBytes("epk", ecPriv, sizeof ecPriv);
   p_.end();

@@ -34,6 +34,7 @@ struct Shot {
   uint8_t  _pad;
   float    preIn;       // pre-brew seconds In / Out, as the machine's settings name them
   float    preOut;
+  float    grind;       // grind setting picked on the Core2 for this shot; < 0 = none
 };
 
 static constexpr uint16_t CURVE_INTERVAL_MS = 250;
@@ -68,5 +69,13 @@ bool alerted();                       // this shot's alert has fired
 uint32_t alertSeq();                  // bumps once per shot when it's time to stop
 
 uint16_t shotsSinceBackflush();
+
+// Grind: the app sends the setting the next shot would copy (the base); after
+// the beans are weighed the Core2 offers base -0.3 ... +0.3, and the pick goes
+// out with the next real shot (flushes don't use it up).
+void  setGrindBase(float g);          // from the app; 0 = unknown
+float grindBase();                    // 0 = unknown
+void  pickGrind(float g);             // NAN = keep the base (clears a pick)
+float pickedGrind();                  // NAN = none
 
 }  // namespace shotlog
