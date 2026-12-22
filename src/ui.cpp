@@ -79,11 +79,17 @@ static uint32_t g_vibOffAt   = 0;       // non-blocking haptic deadline
 static uint8_t  g_baseRot    = 1;       // display rotation as M5Unified set it up
 
 // Grind picker: offered over Home once the beans are weighed (or by tapping the
-// infoline), base -0.3 ... +0.3 around the grind the next shot would copy.
+// infoline), 0.1 steps around the grind the next shot would copy. +/-3 steps fit on
+// screen; the strip drags sideways for the rest.
 static bool     g_grindOpen    = false;
 static uint32_t g_grindCloseAt = 0;
 static constexpr uint32_t GRIND_OPEN_MS = 45000;
-static constexpr int      GRIND_STEPS   = 3;     // each side, 0.1 apart
+static constexpr int      GRIND_STEPS   = 6;     // each side, 0.1 apart
+static constexpr int      GRIND_SHOWN   = 3;     // each side, without dragging
+static constexpr int      GRIND_TW = 40, GRIND_PITCH = GRIND_TW + 4;   // tile, tile + gap
+static constexpr float    GRIND_MAX     = 16.0f; // top of the range Dial-In accepts
+static int      g_grindX       = 0;     // strip offset in px; 0 = base in the middle
+static int      g_dragStartGrind = 0;
 
 // ── power / battery ─────────────────────────────────────────────────────────
 static constexpr uint8_t BRIGHT_FULL = 200, BRIGHT_DIM = 20;
@@ -144,8 +150,24 @@ static std::vector<Btn> g_btns;
 static void applyFlip(){
   M5.Display.setRotation(settings.flipScreen ? (g_baseRot+2)&3 : g_baseRot);
 }
+static float grindAt(int d){ return roundf(shotlog::grindBase()*10 + d)/10; }
+static bool  grindValid(int d){
+  float v=grindAt(d); return d==0 || (v>=0 && v<=GRIND_MAX);
+}
+// Stop where the outermost usable tile sits at the edge of the screen.
+static void clampGrind(){
+  int lo=-GRIND_STEPS, hi=GRIND_STEPS;
+  while (lo<0 && !grindValid(lo)) ++lo;
+  while (hi>0 && !grindValid(hi)) --hi;
+  g_grindX = constrain(g_grindX, min(0,lo+GRIND_SHOWN)*GRIND_PITCH,
+                                 max(0,hi-GRIND_SHOWN)*GRIND_PITCH);
+}
 static void openGrind(){
   if (shotlog::grindBase() <= 0) return;           // the app hasn't sent one yet
+  // start on what's selected: the pick if there is one, else the base
+  float pick = shotlog::pickedGrind();
+  g_grindX = isnan(pick) ? 0 : (int)lroundf((pick-shotlog::grindBase())*10)*GRIND_PITCH;
+  clampGrind();
   g_grindOpen=true; g_grindCloseAt=millis()+GRIND_OPEN_MS; g_dirty=true;
 }
 static void closeGrind(){ g_grindOpen=false; g_dirty=true; }
@@ -491,17 +513,19 @@ static void renderGrind(const lmcloud::State& s){
   else                 snprintf(sub,sizeof sub,"LAST %.1f",base);
   tracked(W/2,62,sub,1,INK_40,&F_LABEL_SM,top_center);
 
-  const int n=2*GRIND_STEPS+1, gap=4, tw=(W-12-(n-1)*gap)/n, th=76, ty=88;
-  const int x0=(W-(n*tw+(n-1)*gap))/2;
-  for(int i=0;i<n;++i){
-    int d=i-GRIND_STEPS;
-    float v=roundf((base+d*0.1f)*10)/10;
-    if (v<0) continue;
-    int x=x0+i*(tw+gap);
+  const int tw=GRIND_TW, th=76, ty=88;
+  bool moreL=false, moreR=false;
+  for(int d=-GRIND_STEPS; d<=GRIND_STEPS; ++d){
+    if (!grindValid(d)) continue;
+    float v=grindAt(d);
+    int x=W/2-tw/2+d*GRIND_PITCH-g_grindX;
+    if (x<0)    moreL=true;                        // cut off or off screen
+    if (x+tw>W) moreR=true;
+    if (x+tw<=0 || x>=W) continue;
     bool sel = isnan(pick) ? d==0 : fabsf(v-pick)<0.05f;
     uint16_t fg = sel ? PAPER : FG();
-    if (sel) g_can.fillSmoothRoundRect(x,ty,tw,th,6,LM_RED);
-    else { g_can.fillSmoothRoundRect(x,ty,tw,th,6,FACE()); g_can.drawRoundRect(x,ty,tw,th,6,BRASS); }
+    g_can.fillSmoothRoundRect(x,ty,tw,th,6,sel?LM_RED:FACE());
+    if (!sel) g_can.drawRoundRect(x,ty,tw,th,6,BRASS);
     char vb[8]; snprintf(vb,sizeof vb,"%.1f",v);
     g_can.setFont(&F_NUM_MD);
     const lgfx::IFont* vf = g_can.textWidth(vb) <= tw-6 ? (const lgfx::IFont*)&F_NUM_MD : &F_LABEL;
@@ -512,7 +536,11 @@ static void renderGrind(const lmcloud::State& s){
     tracked(x+tw/2, ty+th-14, db, 0, sel?PAPER:INK_40, &F_LABEL_SM, middle_center);
     g_btns.push_back({x,ty,tw,th,[d,v]{ shotlog::pickGrind(d==0?NAN:v); closeGrind(); }});
   }
-  tracked(W/2,ty+th+16,"FOR THE NEXT SHOT",2,INK_40,&F_LABEL_SM,middle_center);
+  const int hy=ty+th+16;
+  tracked(W/2,hy,"FOR THE NEXT SHOT",2,INK_40,&F_LABEL_SM,middle_center);
+  // arrows: there's more that way
+  if (moreL) g_can.fillTriangle(12,hy,20,hy-6,20,hy+6,BRASS);
+  if (moreR) g_can.fillTriangle(W-12,hy,W-20,hy-6,W-20,hy+6,BRASS);
   keys({{ "CLOSE", []{ closeGrind(); } }});
 }
 
@@ -1045,7 +1073,7 @@ void debugScreen(int n,float arg){
   g_homePage   = (n==6)?1:(n==7)?2:0;
   g_ctrlScroll = 0;
   g_grindOpen = (n==9);
-  if (n==9) g_grindCloseAt = millis()+GRIND_OPEN_MS;
+  if (n==9){ g_grindCloseAt = millis()+GRIND_OPEN_MS; g_grindX=(int)arg*GRIND_PITCH; clampGrind(); }
   g_scr = (n==4||n==6||n==7||n==9)?Screen::Home
         : (n==5)?Screen::Stats
         : (n==8)?Screen::Settings : (Screen)n;
@@ -1109,7 +1137,19 @@ void tick(){
 
   if (t.wasPressed()){
     g_dragging=false; g_dragStartX=t.x; g_dragStartY=t.y;
-    g_dragStartScroll=g_ctrlScroll;
+    g_dragStartScroll=g_ctrlScroll; g_dragStartGrind=g_grindX;
+  }
+  if (g_grindOpen && !s_swallow){
+    if (touched) g_grindCloseAt=now+GRIND_OPEN_MS;  // still being used
+    int dx=t.x-g_dragStartX;
+    if (t.isPressed() && (g_dragging || abs(dx)>8)){
+      g_dragging=true;                              // suppress tap
+      g_grindX=g_dragStartGrind-dx; clampGrind(); g_dirty=true;
+    }
+    if (t.wasReleased() && g_dragging){             // settle on a whole tile
+      g_grindX=(int)lroundf((float)g_grindX/GRIND_PITCH)*GRIND_PITCH;
+      clampGrind(); g_dirty=true;
+    }
   }
   if (t.isPressed() && scrollable && !s_swallow){
     int dy=t.y-g_dragStartY;
