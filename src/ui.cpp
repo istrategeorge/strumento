@@ -84,7 +84,7 @@ static uint8_t  g_baseRot    = 1;       // display rotation as M5Unified set it 
 static bool     g_grindOpen    = false;
 static uint32_t g_grindCloseAt = 0;
 static constexpr uint32_t GRIND_OPEN_MS = 45000;
-static constexpr int      GRIND_STEPS   = 6;     // each side, 0.1 apart
+static constexpr int      GRIND_STEPS   = 15;    // each side, 0.1 apart
 static constexpr int      GRIND_SHOWN   = 3;     // each side, without dragging
 static constexpr int      GRIND_TW = 40, GRIND_PITCH = GRIND_TW + 4;   // tile, tile + gap
 static constexpr float    GRIND_MAX     = 16.0f; // top of the range Dial-In accepts

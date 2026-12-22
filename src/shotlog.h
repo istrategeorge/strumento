@@ -71,7 +71,7 @@ uint32_t alertSeq();                  // bumps once per shot when it's time to s
 uint16_t shotsSinceBackflush();
 
 // Grind: the app sends the setting the next shot would copy (the base); after
-// the beans are weighed the Core2 offers up to 6 steps of 0.1 either side, and the pick goes
+// the beans are weighed the Core2 offers up to 15 steps of 0.1 either side, and the pick goes
 // out with the next real shot (flushes don't use it up).
 void  setGrindBase(float g);          // from the app; 0 = unknown
 float grindBase();                    // 0 = unknown
