@@ -90,6 +90,7 @@ static constexpr int      GRIND_TW = 40, GRIND_PITCH = GRIND_TW + 4;   // tile, 
 static constexpr float    GRIND_MAX     = 16.0f; // top of the range Dial-In accepts
 static int      g_grindX       = 0;     // strip offset in px; 0 = base in the middle
 static int      g_dragStartGrind = 0;
+static bool     g_bagsOpen     = false; // the picker shows the open bags instead
 
 // ── power / battery ─────────────────────────────────────────────────────────
 static constexpr uint8_t BRIGHT_FULL = 200, BRIGHT_DIM = 20;
@@ -162,8 +163,16 @@ static void clampGrind(){
   g_grindX = constrain(g_grindX, min(0,lo+GRIND_SHOWN)*GRIND_PITCH,
                                  max(0,hi-GRIND_SHOWN)*GRIND_PITCH);
 }
+// Another open bag than the one in use, so there's something to choose.
+static bool bagChoice(){
+  uint32_t cur=shotlog::currentBag();
+  for (auto& b:shotlog::bags()) if (b.key!=cur) return true;
+  return false;
+}
 static void openGrind(){
-  if (shotlog::grindBase() <= 0) return;           // the app hasn't sent one yet
+  // nothing to offer until the app has sent a grind or several bags
+  g_bagsOpen = shotlog::grindBase() <= 0;
+  if (g_bagsOpen && !bagChoice()) return;
   // start on what's selected: the pick if there is one, else the base
   float pick = shotlog::pickedGrind();
   g_grindX = isnan(pick) ? 0 : (int)lroundf((pick-shotlog::grindBase())*10)*GRIND_PITCH;
@@ -482,7 +491,7 @@ static void renderHome(const lmcloud::State& s){
   }
   if (*l) tracked(W/2-dotW/2-12,ly,l,1,lc,&F_LABEL_SM,middle_right);
   // tap the left of the infoline to pick the next shot's grind
-  if (shotlog::grindBase() > 0)
+  if (shotlog::grindBase() > 0 || bagChoice())
     g_btns.push_back({0,ly-14,W/2-dotW/2-4,KEY_Y-(ly-14),[]{ openGrind(); }});
   // Right: maintenance first, then shots not yet in the Dial-In app (worth
   // knowing before switching the Core2 off), then how long since the last one.
@@ -507,7 +516,17 @@ static void renderGrind(const lmcloud::State& s){
   g_can.fillScreen(BG()); vignette(); g_btns.clear();
   header(s);
   float base = shotlog::grindBase(), pick = shotlog::pickedGrind();
-  tracked(W/2,36,"GRIND",4,FG(),&F_LABEL,top_center);
+  bool choice = bagChoice();
+  const char* title = "GRIND";
+  auto bags = shotlog::bags();
+  for (auto& b:bags) if (choice && b.key==shotlog::currentBag()) title=b.name;
+  int nw=tracked(W/2,36,title,choice?1:4,FG(),&F_LABEL,top_center);
+  auto toBags=[]{ g_bagsOpen=true; g_dirty=true; };
+  if (choice){                                     // the coffee; tap for the others
+    int tx=W/2+nw/2+14;
+    g_can.fillTriangle(tx-5,41,tx+5,41,tx,48,BRASS);
+    g_btns.push_back({0,28,W,56,toBags});
+  }
   char sub[40];
   if (dose::pending()) snprintf(sub,sizeof sub,"IN %.1f G   LAST %.1f",dose::value(),base);
   else                 snprintf(sub,sizeof sub,"LAST %.1f",base);
@@ -541,7 +560,39 @@ static void renderGrind(const lmcloud::State& s){
   // arrows: there's more that way
   if (moreL) g_can.fillTriangle(12,hy,20,hy-6,20,hy+6,BRASS);
   if (moreR) g_can.fillTriangle(W-12,hy,W-20,hy-6,W-20,hy+6,BRASS);
-  keys({{ "CLOSE", []{ closeGrind(); } }});
+  if (choice) keys({{ "COFFEE", toBags }, { "CLOSE", []{ closeGrind(); } }});
+  else        keys({{ "CLOSE", []{ closeGrind(); } }});
+}
+
+// ── COFFEE — which open bag the next shots come from ─────────────────────────
+static void renderBags(const lmcloud::State& s){
+  g_can.fillScreen(BG()); vignette(); g_btns.clear();
+  header(s);
+  tracked(W/2,32,"COFFEE",4,FG(),&F_LABEL,top_center);
+  auto bags = shotlog::bags();
+  uint32_t cur = shotlog::currentBag();
+  const int rh=30, gap=4, x=14, w=W-28;
+  int y=54;
+  for (auto& b:bags){
+    bool sel = b.key==cur;
+    g_can.fillSmoothRoundRect(x,y,w,rh,6,sel?LM_RED:FACE());
+    if (!sel) g_can.drawRoundRect(x,y,w,rh,6,BRASS);
+    tracked(x+12,y+rh/2,b.name,1,sel?PAPER:FG(),&F_LABEL,middle_left);
+    if (b.grind>0){
+      char g[12]; snprintf(g,sizeof g,"G %.1f",b.grind);
+      tracked(x+w-12,y+rh/2,g,0,sel?PAPER:INK_40,&F_LABEL_SM,middle_right);
+    }
+    uint32_t key=b.key;
+    g_btns.push_back({x,y,w,rh+gap,[key]{
+      shotlog::pickBag(key);
+      if (shotlog::grindBase()>0) openGrind();       // on to that coffee's grind
+      else closeGrind();
+    }});
+    y+=rh+gap;
+  }
+  keys({{ shotlog::grindBase()>0?"BACK":"CLOSE", []{
+    if (shotlog::grindBase()>0){ g_bagsOpen=false; g_dirty=true; } else closeGrind();
+  }}});
 }
 
 // ── BREWING — the chronograph ────────────────────────────────────────────────
@@ -999,7 +1050,9 @@ static void render(){
   }
   if (g_scr!=Screen::Home) g_grindOpen=false;      // e.g. the shot started
   switch(g_scr){
-    case Screen::Home:     if (g_grindOpen) renderGrind(s); else renderHome(s); break;
+    case Screen::Home:     if (!g_grindOpen) renderHome(s);
+                           else if (g_bagsOpen) renderBags(s); else renderGrind(s);
+                           break;
     case Screen::Brewing:  renderBrewing(s);  break;
     case Screen::Controls: renderControls(s); break;
     case Screen::Settings: renderSettings();  break;
@@ -1072,9 +1125,9 @@ void debugScreen(int n,float arg){
   g_dbgOn      = (n==4||n==6||n==7);
   g_homePage   = (n==6)?1:(n==7)?2:0;
   g_ctrlScroll = 0;
-  g_grindOpen = (n==9);
-  if (n==9){ g_grindCloseAt = millis()+GRIND_OPEN_MS; g_grindX=(int)arg*GRIND_PITCH; clampGrind(); }
-  g_scr = (n==4||n==6||n==7||n==9)?Screen::Home
+  g_grindOpen = (n==9||n==10); g_bagsOpen = (n==10);
+  if (g_grindOpen){ g_grindCloseAt = millis()+GRIND_OPEN_MS; g_grindX=(int)arg*GRIND_PITCH; clampGrind(); }
+  g_scr = (n==4||n==6||n==7||n==9||n==10)?Screen::Home
         : (n==5)?Screen::Stats
         : (n==8)?Screen::Settings : (Screen)n;
   render();
@@ -1142,7 +1195,7 @@ void tick(){
   if (g_grindOpen && !s_swallow){
     if (touched) g_grindCloseAt=now+GRIND_OPEN_MS;  // still being used
     int dx=t.x-g_dragStartX;
-    if (t.isPressed() && (g_dragging || abs(dx)>8)){
+    if (!g_bagsOpen && t.isPressed() && (g_dragging || abs(dx)>8)){
       g_dragging=true;                              // suppress tap
       g_grindX=g_dragStartGrind-dx; clampGrind(); g_dirty=true;
     }

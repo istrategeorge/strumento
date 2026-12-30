@@ -36,6 +36,10 @@ static volatile float      g_drip   = DRIP_DEFAULT;
 static volatile float      g_react  = REACT_DEFAULT;
 static volatile float      g_grindBase = 0;
 static volatile float      g_grindPick = NAN;
+static std::vector<Bag>    g_bags;                // under Lock
+static volatile uint32_t   g_bagActive = 0;       // as the app last said
+static volatile uint32_t   g_bagPick   = 0;       // picked here, not confirmed yet
+static std::function<void()> g_bagCb;
 static volatile uint16_t   g_bfCount = 0;
 static uint64_t            g_bfSeenCleanMs = 0;
 
@@ -60,12 +64,13 @@ static String curvePath(uint32_t id) { return "/c" + String(id); }
 static void persist() {   // call under Lock
   Preferences p; p.begin("shots", false);
   p.putUInt("next", g_nextId);
-  if (g_q.empty()) p.remove("q4");
-  else p.putBytes("q4", g_q.data(), g_q.size() * sizeof(Shot));
+  if (g_q.empty()) p.remove("q5");
+  else p.putBytes("q5", g_q.data(), g_q.size() * sizeof(Shot));
   p.end();
 }
 
-// Earlier queue layouts: before pre-brew was recorded ("q2"), before grind ("q3").
+// Earlier queue layouts: before pre-brew was recorded ("q2"), before grind ("q3"),
+// before the bag ("q4").
 struct ShotV2 {
   uint32_t id, startEpoch;
   float    seconds, yield, tempC, dose, target;
@@ -79,6 +84,16 @@ struct ShotV3 {
   uint8_t  _pad;
   float    preIn, preOut;
 };
+struct ShotV4 : ShotV3 { float grind; };
+
+static void persistBags() {   // call under Lock
+  Preferences p; p.begin("shots", false);
+  p.putUInt("bagA", g_bagActive);
+  p.putUInt("bagP", g_bagPick);
+  if (g_bags.empty()) p.remove("bags");
+  else p.putBytes("bags", g_bags.data(), g_bags.size() * sizeof(Bag));
+  p.end();
+}
 
 static void persistExtras() {
   Preferences p; p.begin("shots", false);
@@ -95,8 +110,8 @@ void begin() {
   Preferences p; p.begin("shots", false);
   g_nextId = p.getUInt("next", 1);
   p.remove("q");                      // pre-dose layout; never left non-empty in practice
-  size_t n = p.getBytesLength("q4") / sizeof(Shot);
-  if (n) { g_q.resize(n); p.getBytes("q4", g_q.data(), n * sizeof(Shot)); }
+  size_t n = p.getBytesLength("q5") / sizeof(Shot);
+  if (n) { g_q.resize(n); p.getBytes("q5", g_q.data(), n * sizeof(Shot)); }
   // Shots still waiting in an older layout: keep them, with what they lack unknown.
   size_t old = p.getBytesLength("q2") / sizeof(ShotV2);
   if (old) {
@@ -104,7 +119,7 @@ void begin() {
     p.getBytes("q2", v.data(), old * sizeof(ShotV2));
     for (auto& o : v)
       g_q.push_back({ o.id, o.startEpoch, o.seconds, o.yield, o.tempC, o.dose, o.target,
-                      o.curveN, -1, 0, 0, 0, -1 });
+                      o.curveN, -1, 0, 0, 0, -1, 0 });
   }
   old = p.getBytesLength("q3") / sizeof(ShotV3);
   if (old) {
@@ -112,10 +127,25 @@ void begin() {
     p.getBytes("q3", v.data(), old * sizeof(ShotV3));
     for (auto& o : v)
       g_q.push_back({ o.id, o.startEpoch, o.seconds, o.yield, o.tempC, o.dose, o.target,
-                      o.curveN, o.preMode, 0, o.preIn, o.preOut, -1 });
+                      o.curveN, o.preMode, 0, o.preIn, o.preOut, -1, 0 });
+  }
+  old = p.getBytesLength("q4") / sizeof(ShotV4);
+  if (old) {
+    std::vector<ShotV4> v(old);
+    p.getBytes("q4", v.data(), old * sizeof(ShotV4));
+    for (auto& o : v)
+      g_q.push_back({ o.id, o.startEpoch, o.seconds, o.yield, o.tempC, o.dose, o.target,
+                      o.curveN, o.preMode, 0, o.preIn, o.preOut, o.grind, 0 });
   }
   std::sort(g_q.begin(), g_q.end(), [](const Shot& a, const Shot& b){ return a.id < b.id; });
-  p.remove("q2"); p.remove("q3");
+  if (old || p.isKey("q2") || p.isKey("q3")) {   // rewrite in the current layout first
+    p.putBytes("q5", g_q.data(), g_q.size() * sizeof(Shot));
+    p.remove("q2"); p.remove("q3"); p.remove("q4");
+  }
+  n = std::min(p.getBytesLength("bags") / sizeof(Bag), MAX_BAGS);
+  if (n) { g_bags.resize(n); p.getBytes("bags", g_bags.data(), n * sizeof(Bag)); }
+  g_bagActive = p.getUInt("bagA", 0);
+  g_bagPick   = p.getUInt("bagP", 0);
   g_grindBase = p.getFloat("grd", 0);
   g_target = p.getFloat("tgt", 0);
   g_drip   = p.getFloat("drip", DRIP_DEFAULT);
@@ -250,7 +280,8 @@ static void finalize() {
     Lock _l;
     s = { g_nextId++, g_startEpoch, g_seconds, y, lmcloud::state().coffeeTarget,
           d, g_shotTarget, (uint16_t)(y > 0 && g_fsOk ? g_curveN : 0),
-          g_preMode, 0, g_preIn, g_preOut, isnan(g_grindPick) ? -1.0f : (float)g_grindPick };
+          g_preMode, 0, g_preIn, g_preOut, isnan(g_grindPick) ? -1.0f : (float)g_grindPick,
+          g_bagPick };
     g_q.push_back(s);
     if (g_q.size() > MAX_QUEUE) {
       if (g_fsOk) SPIFFS.remove(curvePath(g_q.front().id));
@@ -265,6 +296,8 @@ static void finalize() {
     float g = g_grindPick;
     g_grindPick = NAN;
     setGrindBase(g);
+    Lock _l;
+    for (auto& b : g_bags) if (b.key == currentBag()) { b.grind = g; persistBags(); }
   }
   Serial.printf("[shots] #%u queued: %.1fs, %s%.1f g out, %s%.1f g in, target %.1f g, "
                 "curve %u (%u waiting)\n", (unsigned)s.id, s.seconds,
@@ -393,6 +426,54 @@ void pickGrind(float g) {
   else Serial.printf("[shots] grind picked %.1f\n", (float)g_grindPick);
 }
 float pickedGrind() { return g_grindPick; }
+
+void setBags(const char* text) {
+  char* p = nullptr;
+  uint32_t active = strtoul(text, &p, 10);
+  std::vector<Bag> list;
+  while (list.size() < MAX_BAGS && (p = strchr(p, '\n')) && *++p) {
+    Bag b{};
+    b.key = strtoul(p, &p, 10);
+    if (*p == ' ') b.grind = strtof(p + 1, &p);
+    if (*p == ' ') ++p;
+    size_t n = 0;
+    for (; *p && *p != '\n'; ++p)
+      if (*p >= ' ' && *p <= '~' && n < sizeof b.name - 1) b.name[n++] = *p;
+    if (b.key && n) list.push_back(b);
+  }
+  Lock _l;
+  g_bags = std::move(list);
+  g_bagActive = active;
+  // The app has taken the pick over, or no longer has that bag open. Otherwise
+  // it hasn't seen the pick yet: keep it.
+  bool known = false;
+  for (auto& b : g_bags) known |= b.key == g_bagPick;
+  if (g_bagPick == active || !known) g_bagPick = 0;
+  persistBags();
+  Serial.printf("[shots] %u open bags, active %u%s\n", (unsigned)g_bags.size(),
+                (unsigned)active, g_bagPick ? ", another one picked here" : "");
+}
+std::vector<Bag> bags() { Lock _l; return g_bags; }
+uint32_t pickedBag()  { return g_bagPick; }
+uint32_t currentBag() { return g_bagPick ? g_bagPick : g_bagActive; }
+void onBagPicked(std::function<void()> cb) { g_bagCb = std::move(cb); }
+
+void pickBag(uint32_t key) {
+  if (!key || key == currentBag()) return;
+  float grind = 0;
+  {
+    Lock _l;
+    auto it = std::find_if(g_bags.begin(), g_bags.end(), [&](const Bag& b){ return b.key == key; });
+    if (it == g_bags.end()) return;
+    grind = it->grind;
+    g_bagPick = key;       // also when it's the app's active one: a switch may be on its way
+    persistBags();
+    Serial.printf("[shots] bag picked: %s\n", it->name);
+  }
+  g_grindPick = NAN;       // that was for the other coffee
+  if (grind > 0) setGrindBase(grind);
+  if (g_bagCb) g_bagCb();
+}
 
 float yieldNow() {
   float w;

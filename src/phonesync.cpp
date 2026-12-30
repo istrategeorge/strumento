@@ -11,10 +11,12 @@ static const char* ACK_UUID   = "5f0e0003-8b4c-4e1a-9d2f-3c6a7b1e2d40";
 static const char* TARGET_UUID = "5f0e0004-8b4c-4e1a-9d2f-3c6a7b1e2d40";
 static const char* CURVE_UUID  = "5f0e0005-8b4c-4e1a-9d2f-3c6a7b1e2d40";
 static const char* GRIND_UUID  = "5f0e0006-8b4c-4e1a-9d2f-3c6a7b1e2d40";
-static constexpr size_t PER_READ = 4;        // keeps the value well under 512 bytes
+static const char* BAGS_UUID   = "5f0e0007-8b4c-4e1a-9d2f-3c6a7b1e2d40";
+static constexpr size_t PER_READ = 3;        // keeps the value under 512 bytes
 static constexpr size_t CURVE_CHUNK = 480;
 
 static NimBLECharacteristic* g_shots = nullptr;
+static NimBLECharacteristic* g_bags  = nullptr;
 static volatile uint32_t     g_curveId = 0, g_curveOff = 0;   // next curve read
 static volatile int          g_peers = 0;
 
@@ -37,6 +39,7 @@ static std::string render() {
     o["k"]  = s.curveN;
     o["p"]  = s.preMode;
     if (s.grind >= 0) o["gs"] = roundf(s.grind * 10) / 10;
+    if (s.bag) o["b"] = s.bag;
     if (s.preMode > 0) {
       o["pi"] = roundf(s.preIn * 10) / 10;
       o["po"] = roundf(s.preOut * 10) / 10;
@@ -102,6 +105,19 @@ class GrindCb : public NimBLECharacteristicCallbacks {
     shotlog::setGrindBase(strtof(v.c_str(), nullptr));
   }
 };
+// Open bags: the app writes the list; reading (or the notify) gives the bag
+// picked on the Core2 for the app to make active.
+static void setBagValue(NimBLECharacteristic* c) {
+  char b[12]; snprintf(b, sizeof b, "%u", (unsigned)shotlog::pickedBag()); c->setValue(b);
+}
+class BagsCb : public NimBLECharacteristicCallbacks {
+  void onRead(NimBLECharacteristic* c) override { setBagValue(c); }
+  void onWrite(NimBLECharacteristic* c) override {
+    std::string v = c->getValue();
+    shotlog::setBags(v.c_str());
+  }
+};
+static BagsCb   g_bagsCb;
 static GrindCb  g_grindCb;
 static TargetCb g_targetCb;
 static CurveCb  g_curveCb;
@@ -125,6 +141,9 @@ void begin() {
   crv->setCallbacks(&g_curveCb);
   NimBLECharacteristic* grd = svc->createCharacteristic(GRIND_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
   grd->setCallbacks(&g_grindCb);
+  g_bags = svc->createCharacteristic(BAGS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY);
+  g_bags->setCallbacks(&g_bagsCb);
+  shotlog::onBagPicked([]{ setBagValue(g_bags); g_bags->notify(); });
   svc->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();

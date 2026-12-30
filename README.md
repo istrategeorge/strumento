@@ -54,6 +54,10 @@ shot logging. Tested on a Linea Micra.
   "N TO SYNC" until then.
 - Only paddle shots count: weighing beans, flushes and backflushes are never
   logged, and runs under 5 seconds are ignored.
+- After the beans are weighed, a pop-up offers grind settings around the last
+  one (drag sideways for more). With more than one bag open in Dial-In, it also
+  shows the coffee: tap the name to switch to another open bag. Both go out with
+  the next shot; the picked bag becomes the active one in the app.
 
 **Fixes**
 - La Marzocco's updated privacy policy blocks the cloud API until it's

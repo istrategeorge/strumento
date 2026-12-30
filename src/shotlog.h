@@ -35,6 +35,7 @@ struct Shot {
   float    preIn;       // pre-brew seconds In / Out, as the machine's settings name them
   float    preOut;
   float    grind;       // grind setting picked on the Core2 for this shot; < 0 = none
+  uint32_t bag;         // key of the coffee bag picked on the Core2; 0 = the app's active bag
 };
 
 static constexpr uint16_t CURVE_INTERVAL_MS = 250;
@@ -77,5 +78,21 @@ void  setGrindBase(float g);          // from the app; 0 = unknown
 float grindBase();                    // 0 = unknown
 void  pickGrind(float g);             // NAN = keep the base (clears a pick)
 float pickedGrind();                  // NAN = none
+
+// Coffee bags: the app sends its open bags (most recent first) and which one is
+// active. Picking another here is told to the app, which makes it the active bag;
+// until the app confirms, shots carry the picked bag's key.
+struct Bag {
+  uint32_t key;                       // the app's identifier, never 0
+  float    grind;                     // what the bag's next shot would copy; 0 = unknown
+  char     name[24];                  // printable ASCII
+};
+static constexpr size_t MAX_BAGS = 4;
+void setBags(const char* text);       // "<active key>\n" then "<key> <grind> <name>\n" each
+std::vector<Bag> bags();
+uint32_t currentBag();                // the pick, else the app's active bag; 0 = unknown
+uint32_t pickedBag();                 // not confirmed by the app yet; 0 = none
+void pickBag(uint32_t key);
+void onBagPicked(std::function<void()> cb);
 
 }  // namespace shotlog
